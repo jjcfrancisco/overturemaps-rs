@@ -1,0 +1,55 @@
+//! Async Rust client for [Overture Maps](https://overturemaps.org) data.
+//!
+//! The Rust counterpart of [overturemaps-py](https://github.com/OvertureMaps/overturemaps-py).
+//! It lists releases, streams features of one type inside a bounding box as
+//! Arrow [`RecordBatch`](arrow::array::RecordBatch)es, counts them, and looks
+//! up features by GERS ID.
+//!
+//! Queries use the release's STAC index to read only the files that overlap
+//! the bbox, then filter rows on the `bbox` column. Geometry stays as WKB and
+//! the `geometry` field is tagged with the `geoarrow.wkb` extension name.
+//!
+//! ```no_run
+//! use futures::TryStreamExt;
+//! use overturemaps::{BBox, Client, OvertureType};
+//!
+//! # async fn run() -> overturemaps::Result<()> {
+//! let client = Client::new()?;
+//! let bbox = BBox::new(-0.13, 51.50, -0.12, 51.51)?;
+//! let mut stream = client.query(OvertureType::Place).bbox(bbox).stream().await?;
+//! while let Some(batch) = stream.try_next().await? {
+//!     println!("{} places", batch.num_rows());
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! By default the client reads the public `overturemaps-us-west-2` bucket
+//! anonymously and the catalog from <https://stac.overturemaps.org>. Use
+//! [`Client::builder`] to read from any other [`ObjectStore`](object_store::ObjectStore),
+//! such as a local mirror.
+
+mod client;
+mod error;
+mod filter;
+mod gers;
+mod query;
+mod reader;
+mod stac;
+mod types;
+
+pub use arrow;
+pub use object_store;
+
+pub use client::{
+    Client, ClientBuilder, DEFAULT_BUCKET, DEFAULT_CATALOG_TTL, DEFAULT_REGION,
+    DEFAULT_STAC_TIMEOUT, DEFAULT_STAC_URL,
+};
+pub use error::{Error, Result};
+pub use gers::GersRecord;
+pub use query::{FeatureStream, Query};
+pub use types::{BBox, OvertureType};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

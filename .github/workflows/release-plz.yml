@@ -1,0 +1,56 @@
+name: Release-plz
+
+# Disabled until the repo variable RELEASE_ENABLED is set to "true".
+# See the setup steps in the PR that added this file.
+# No workflow-level concurrency on purpose: a queued release run must never be
+# cancelled by a newer push, or a release could be skipped.
+on: # zizmor: ignore[concurrency-limits]
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release:
+    name: Release
+    if: vars.RELEASE_ENABLED == 'true' && github.repository_owner == 'jjcfrancisco'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write # push tags and create GitHub releases
+      pull-requests: read # find the merged release PR
+      id-token: write # crates.io trusted publishing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
+
+  release-pr:
+    name: Release PR
+    if: vars.RELEASE_ENABLED == 'true' && github.repository_owner == 'jjcfrancisco'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write # push the release PR branch
+      pull-requests: write # open and update the release PR
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}

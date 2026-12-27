@@ -1,0 +1,297 @@
+//! Parquet row-group pruning, row filters and schema tagging shared by
+//! queries and GERS lookups.
+
+use std::sync::Arc;
+
+use arrow::array::{Array, AsArray, BooleanArray, Float64Array, RecordBatch, StringArray};
+use arrow::compute::kernels::cmp::{eq, gt, lt};
+use arrow::compute::{and, cast, prep_null_mask_filter};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::error::ArrowError;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection, RowSelector};
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::page_index::column_index::ColumnIndexMetaData;
+use parquet::file::statistics::Statistics;
+use parquet::schema::types::SchemaDescriptor;
+
+use crate::stac::bbox_columns;
+use crate::{BBox, Error, Result};
+
+pub(crate) const GEOARROW_WKB: &str = "geoarrow.wkb";
+const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
+
+/// Tag the `geometry` field as `geoarrow.wkb`, keeping its other field
+/// metadata. Schema-level metadata (such as GeoParquet `geo`) describes one
+/// file only, so it is dropped.
+pub(crate) fn tag_geometry(schema: &Schema) -> SchemaRef {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            if f.name() == "geometry" {
+                let mut field = Field::clone(f);
+                field
+                    .metadata_mut()
+                    .insert(EXTENSION_NAME_KEY, GEOARROW_WKB);
+                Arc::new(field)
+            } else {
+                Arc::clone(f)
+            }
+        })
+        .collect::<Vec<_>>();
+    Arc::new(Schema::new(fields))
+}
+
+/// Leaf column indices of `bbox.xmin`, `bbox.ymin`, `bbox.xmax`, `bbox.ymax`.
+pub(crate) fn bbox_leaves(schema: &SchemaDescriptor) -> Result<[usize; 4]> {
+    let find = |name: &str| {
+        leaf_index(schema, &["bbox", name])
+            .ok_or_else(|| Error::Stac(format!("data file has no `bbox.{name}` column")))
+    };
+    Ok([find("xmin")?, find("ymin")?, find("xmax")?, find("ymax")?])
+}
+
+pub(crate) fn leaf_index(schema: &SchemaDescriptor, path: &[&str]) -> Option<usize> {
+    schema.columns().iter().position(|c| {
+        c.path()
+            .parts()
+            .iter()
+            .map(String::as_str)
+            .eq(path.iter().copied())
+    })
+}
+
+/// Rows whose `bbox` overlaps `query`, using the same strict test as
+/// [`BBox::intersects`]. Null bboxes don't match.
+pub(crate) fn bbox_mask(batch: &RecordBatch, query: &BBox) -> Result<BooleanArray, ArrowError> {
+    let bbox = batch
+        .column_by_name("bbox")
+        .ok_or_else(|| ArrowError::SchemaError("no bbox column".into()))?
+        .as_struct();
+    let cols = bbox_columns(bbox).map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
+    let s = |v: f64| Float64Array::new_scalar(v);
+    let mut mask = and(
+        &and(
+            &lt(&cols.xmin, &s(query.xmax))?,
+            &gt(&cols.xmax, &s(query.xmin))?,
+        )?,
+        &and(
+            &lt(&cols.ymin, &s(query.ymax))?,
+            &gt(&cols.ymax, &s(query.ymin))?,
+        )?,
+    )?;
+    if let Some(nulls) = bbox.nulls() {
+        mask = and(&mask, &BooleanArray::new(nulls.inner().clone(), None))?;
+    }
+    Ok(drop_nulls(mask))
+}
+
+fn drop_nulls(mask: BooleanArray) -> BooleanArray {
+    if mask.null_count() == 0 {
+        mask
+    } else {
+        prep_null_mask_filter(&mask)
+    }
+}
+
+/// Rows whose `id` equals `id`.
+pub(crate) fn id_mask(batch: &RecordBatch, id: &str) -> Result<BooleanArray, ArrowError> {
+    let col = batch
+        .column_by_name("id")
+        .ok_or_else(|| ArrowError::SchemaError("no id column".into()))?;
+    let col = cast(col, &DataType::Utf8)?;
+    let mask = eq(&col, &StringArray::new_scalar(id))?;
+    Ok(drop_nulls(mask))
+}
+
+pub(crate) fn bbox_row_filter(schema: &SchemaDescriptor, query: BBox) -> Result<RowFilter> {
+    let mask = ProjectionMask::leaves(schema, bbox_leaves(schema)?);
+    let pred = ArrowPredicateFn::new(mask, move |batch| bbox_mask(&batch, &query));
+    Ok(RowFilter::new(vec![Box::new(pred)]))
+}
+
+pub(crate) fn id_row_filter(schema: &SchemaDescriptor, id: String) -> Result<RowFilter> {
+    let leaf = leaf_index(schema, &["id"])
+        .ok_or_else(|| Error::Stac("parquet file has no `id` column".into()))?;
+    let mask = ProjectionMask::leaves(schema, [leaf]);
+    let pred = ArrowPredicateFn::new(mask, move |batch| id_mask(&batch, &id));
+    Ok(RowFilter::new(vec![Box::new(pred)]))
+}
+
+fn f64_min_max(stats: Option<&Statistics>) -> (Option<f64>, Option<f64>) {
+    match stats {
+        Some(Statistics::Double(s)) => (s.min_opt().copied(), s.max_opt().copied()),
+        Some(Statistics::Float(s)) => (
+            s.min_opt().map(|v| f64::from(*v)),
+            s.max_opt().map(|v| f64::from(*v)),
+        ),
+        _ => (None, None),
+    }
+}
+
+/// Row groups that may hold rows whose bbox overlaps `query`, judged from
+/// column statistics. With `strict`, edge-touching boxes are excluded like
+/// [`BBox::intersects`]; otherwise they're kept.
+pub(crate) fn prune_by_bbox(
+    metadata: &ParquetMetaData,
+    leaves: [usize; 4],
+    query: &BBox,
+    strict: bool,
+) -> Vec<usize> {
+    let [xmin, ymin, xmax, ymax] = leaves;
+    let before = |a: f64, b: f64| if strict { a >= b } else { a > b };
+    metadata
+        .row_groups()
+        .iter()
+        .enumerate()
+        .filter(|(_, rg)| {
+            let stat = |leaf: usize| f64_min_max(rg.column(leaf).statistics());
+            let (min_xmin, _) = stat(xmin);
+            let (min_ymin, _) = stat(ymin);
+            let (_, max_xmax) = stat(xmax);
+            let (_, max_ymax) = stat(ymax);
+            let disjoint = min_xmin.is_some_and(|v| before(v, query.xmax))
+                || max_xmax.is_some_and(|v| before(query.xmin, v))
+                || min_ymin.is_some_and(|v| before(v, query.ymax))
+                || max_ymax.is_some_and(|v| before(query.ymin, v));
+            !disjoint
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Row groups whose `id` statistics may contain `id`.
+pub(crate) fn prune_by_id(metadata: &ParquetMetaData, leaf: usize, id: &str) -> Vec<usize> {
+    let id = id.as_bytes();
+    metadata
+        .row_groups()
+        .iter()
+        .enumerate()
+        .filter(|(_, rg)| match rg.column(leaf).statistics() {
+            Some(Statistics::ByteArray(s)) => {
+                s.min_opt().is_none_or(|min| min.data() <= id)
+                    && s.max_opt().is_none_or(|max| max.data() >= id)
+            }
+            _ => true,
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Rows in `row_groups` (in order) whose `id` page statistics may contain
+/// `id`, from the page index. `None` if the file has no page index for the
+/// `id` column, in which case every row of `row_groups` is read.
+pub(crate) fn select_pages_by_id(
+    metadata: &ParquetMetaData,
+    row_groups: &[usize],
+    leaf: usize,
+    id: &str,
+) -> Option<RowSelection> {
+    let id = id.as_bytes();
+    let mut selectors = Vec::new();
+    for &rg in row_groups {
+        let page_index = metadata.page_index_for_row_group(rg);
+        let ColumnIndexMetaData::BYTE_ARRAY(index) = page_index.column_index(leaf)? else {
+            return None;
+        };
+        let pages = page_index.offset_index(leaf)?.page_locations();
+        let num_rows = metadata.row_group(rg).num_rows();
+        for (i, page) in pages.iter().enumerate() {
+            let end = pages.get(i + 1).map_or(num_rows, |p| p.first_row_index);
+            let rows = usize::try_from(end - page.first_row_index).ok()?;
+            let keep = !index.is_null_page(i)
+                && index.min_value(i).is_none_or(|min| min <= id)
+                && index.max_value(i).is_none_or(|max| max >= id);
+            selectors.push(if keep {
+                RowSelector::select(rows)
+            } else {
+                RowSelector::skip(rows)
+            });
+        }
+    }
+    Some(selectors.into())
+}
+
+/// Rebuild the batch with `schema`, which only differs in field metadata.
+pub(crate) fn with_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    Ok(RecordBatch::try_new(
+        Arc::clone(schema),
+        batch.columns().to_vec(),
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{ArrayRef, StructArray};
+    use arrow::datatypes::Fields;
+
+    fn bbox_batch(rows: &[Option<[f64; 4]>]) -> RecordBatch {
+        let col = |i: usize| -> ArrayRef {
+            Arc::new(Float64Array::from_iter(
+                rows.iter().map(|r| r.map(|b| b[i])),
+            ))
+        };
+        let fields = Fields::from(
+            ["xmin", "ymin", "xmax", "ymax"]
+                .map(|n| Field::new(n, DataType::Float64, true))
+                .to_vec(),
+        );
+        let nulls = rows.iter().map(Option::is_some).collect::<Vec<_>>();
+        let s = StructArray::new(fields, (0..4).map(col).collect(), Some(nulls.into()));
+        RecordBatch::try_from_iter([("bbox", Arc::new(s) as ArrayRef)]).unwrap()
+    }
+
+    #[test]
+    fn bbox_mask_matches_overlapping_rows_only() {
+        let batch = bbox_batch(&[
+            Some([1.0, 1.0, 2.0, 2.0]),
+            Some([20.0, 20.0, 21.0, 21.0]),
+            None,
+            Some([5.0, 0.0, 6.0, 1.0]),
+        ]);
+        let q = BBox::new(0.0, 0.0, 5.0, 5.0).unwrap();
+        let mask = bbox_mask(&batch, &q).unwrap();
+        assert_eq!(
+            mask.iter().collect::<Vec<_>>(),
+            [Some(true), Some(false), Some(false), Some(false)]
+        );
+    }
+
+    #[test]
+    fn page_selection_keeps_only_pages_that_may_hold_the_id() {
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+        use parquet::file::properties::WriterProperties;
+
+        // Two row groups of six sorted ids, two rows per page.
+        let ids = StringArray::from_iter_values([
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l",
+        ]);
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(ids) as ArrayRef)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(6))
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .build();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .parse_and_finish(&bytes::Bytes::from(buf))
+            .unwrap();
+        let selected = |rgs: &[usize], id: &str| {
+            let sel = select_pages_by_id(&metadata, rgs, 0, id).expect("page index");
+            sel.iter()
+                .map(|s| (s.skip, s.row_count))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(selected(&[1], "j"), [(true, 2), (false, 2), (true, 2)]);
+        assert_eq!(selected(&[0, 1], "c"), [(true, 2), (false, 2), (true, 8)]);
+        assert_eq!(selected(&[0], "zz"), [(true, 6)]);
+    }
+}

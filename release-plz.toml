@@ -1,0 +1,8 @@
+# release-plz config: https://release-plz.dev/docs/config
+# The GitHub workflow only runs when the repo variable RELEASE_ENABLED is "true".
+
+[workspace]
+changelog_update = true
+git_release_enable = true
+git_tag_enable = true
+semver_check = true
