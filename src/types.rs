@@ -109,12 +109,18 @@ impl FromStr for OvertureType {
 }
 
 /// A bounding box in WGS84 longitude and latitude.
+///
+/// Build one with [`BBox::new`], which rejects non-finite or inverted bounds.
+///
+/// ```compile_fail
+/// let b = overturemaps::BBox { xmin: f64::NAN, ymin: 0.0, xmax: 1.0, ymax: 1.0 };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BBox {
-    pub xmin: f64,
-    pub ymin: f64,
-    pub xmax: f64,
-    pub ymax: f64,
+    pub(crate) xmin: f64,
+    pub(crate) ymin: f64,
+    pub(crate) xmax: f64,
+    pub(crate) ymax: f64,
 }
 
 impl BBox {
@@ -136,6 +142,26 @@ impl BBox {
             xmax,
             ymax,
         })
+    }
+
+    /// Minimum longitude.
+    pub fn xmin(&self) -> f64 {
+        self.xmin
+    }
+
+    /// Minimum latitude.
+    pub fn ymin(&self) -> f64 {
+        self.ymin
+    }
+
+    /// Maximum longitude.
+    pub fn xmax(&self) -> f64 {
+        self.xmax
+    }
+
+    /// Maximum latitude.
+    pub fn ymax(&self) -> f64 {
+        self.ymax
     }
 
     /// Whether the two boxes overlap. Boxes that only touch at an edge don't
