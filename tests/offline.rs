@@ -1,0 +1,209 @@
+mod common;
+
+use common::{BUILDING_B, OLD_RELEASE, RELEASE, fixture};
+use futures::TryStreamExt;
+use object_store::ObjectStoreExt;
+use object_store::path::Path;
+use overturemaps::arrow::array::{AsArray, RecordBatch};
+use overturemaps::arrow::datatypes::Schema;
+use overturemaps::{BBox, Error, OvertureType};
+
+fn ids(batches: &[RecordBatch]) -> Vec<String> {
+    let mut ids: Vec<String> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column_by_name("id")
+                .unwrap()
+                .as_string::<i32>()
+                .iter()
+                .map(|s| s.unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn assert_geoarrow(schema: &Schema) {
+    let field = schema.field_with_name("geometry").unwrap();
+    assert_eq!(
+        field
+            .metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str),
+        Some("geoarrow.wkb")
+    );
+}
+
+fn bbox(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> BBox {
+    BBox::new(xmin, ymin, xmax, ymax).unwrap()
+}
+
+#[tokio::test]
+async fn lists_releases_and_latest() {
+    let f = fixture().await;
+    assert_eq!(f.client.releases().await.unwrap(), [OLD_RELEASE, RELEASE]);
+    assert_eq!(f.client.latest_release().await.unwrap(), RELEASE);
+}
+
+#[tokio::test]
+async fn bbox_query_reads_only_overlapping_files_and_rows() {
+    let f = fixture().await;
+    // A read of building b would now fail, so success proves the file was skipped.
+    f.data
+        .delete(&Path::parse(BUILDING_B).unwrap())
+        .await
+        .unwrap();
+
+    let stream = f
+        .client
+        .query(OvertureType::Building)
+        .bbox(bbox(0.0, 0.0, 5.0, 5.0))
+        .stream()
+        .await
+        .unwrap();
+    assert_geoarrow(&stream.schema());
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    assert_eq!(ids(&batches), ["a1"]);
+    for b in &batches {
+        assert_geoarrow(&b.schema());
+    }
+}
+
+#[tokio::test]
+async fn query_without_bbox_returns_every_feature_of_the_type() {
+    let f = fixture().await;
+    let batches: Vec<RecordBatch> = f
+        .client
+        .query(OvertureType::Building)
+        .release(RELEASE)
+        .stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(ids(&batches), ["a1", "a2", "b1"]);
+}
+
+#[tokio::test]
+async fn bbox_with_no_files_gives_empty_stream_with_schema() {
+    let f = fixture().await;
+    let q = f
+        .client
+        .query(OvertureType::Building)
+        .bbox(bbox(50.0, 50.0, 60.0, 60.0));
+    let stream = q.clone().stream().await.unwrap();
+    assert_geoarrow(&stream.schema());
+    assert!(stream.schema().field_with_name("bbox").is_ok());
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    assert!(batches.is_empty());
+    assert_eq!(q.count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn counts_rows() {
+    let f = fixture().await;
+    let q = f.client.query(OvertureType::Building);
+    assert_eq!(q.clone().count().await.unwrap(), 3);
+    assert_eq!(
+        q.clone()
+            .bbox(bbox(0.0, 0.0, 10.0, 10.0))
+            .count()
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(q.bbox(bbox(0.0, 0.0, 5.0, 5.0)).count().await.unwrap(), 1);
+    let places = f
+        .client
+        .query(OvertureType::Place)
+        .bbox(bbox(4.0, 4.0, 6.0, 6.0));
+    assert_eq!(places.count().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn unknown_release_and_missing_type_are_errors() {
+    let f = fixture().await;
+    let err = f
+        .client
+        .query(OvertureType::Building)
+        .release("1999-01-01.0")
+        .count()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::ReleaseNotFound(r) if r == "1999-01-01.0"),
+        "{err}"
+    );
+
+    let err = f
+        .client
+        .query(OvertureType::Water)
+        .count()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::NoFilesForType {
+                overture_type: OvertureType::Water,
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn gers_lookup_finds_record_case_insensitively() {
+    let f = fixture().await;
+    let r = f.client.gers_lookup("A1").await.unwrap().unwrap();
+    assert_eq!(r.id, "a1");
+    assert_eq!(r.version, 2);
+    assert_eq!(r.release, RELEASE);
+    assert_eq!(r.first_seen.as_deref(), Some(OLD_RELEASE));
+    assert_eq!(r.last_changed, None);
+    assert_eq!(r.bbox, Some(bbox(1.0, 1.0, 2.0, 2.0)));
+    assert_eq!(
+        r.path.as_deref(),
+        Some("release/2026-02-01.0/theme=buildings/type=building/a.parquet")
+    );
+
+    // Leading slash in the registry path is handled.
+    let p = f.client.gers_lookup("p1").await.unwrap().unwrap();
+    assert_eq!(
+        p.path.as_deref(),
+        Some("release/2026-02-01.0/theme=places/type=place/p.parquet")
+    );
+}
+
+#[tokio::test]
+async fn gers_lookup_of_unknown_id_is_none() {
+    let f = fixture().await;
+    // Inside reg-1's range but not in the file.
+    assert_eq!(f.client.gers_lookup("c0").await.unwrap(), None);
+    // Above every manifest max_id.
+    assert_eq!(f.client.gers_lookup("zz").await.unwrap(), None);
+    assert!(f.client.feature_by_id("zz").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn removed_feature_has_record_but_no_path() {
+    let f = fixture().await;
+    let r = f.client.gers_lookup("gone").await.unwrap().unwrap();
+    assert_eq!(r.path, None);
+    assert_eq!(r.bbox, None);
+    assert!(f.client.feature_by_id("gone").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn feature_by_id_reads_the_row() {
+    let f = fixture().await;
+    let batch = f.client.feature_by_id("a2").await.unwrap().unwrap();
+    assert_eq!(ids(std::slice::from_ref(&batch)), ["a2"]);
+    assert_geoarrow(&batch.schema());
+
+    let batch = f.client.feature_by_id("P1").await.unwrap().unwrap();
+    assert_eq!(ids(&[batch]), ["p1"]);
+}

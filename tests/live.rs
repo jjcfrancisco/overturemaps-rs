@@ -1,0 +1,55 @@
+//! Smoke tests against the real Overture bucket and STAC catalog.
+//! Run with `cargo test --test live -- --ignored`.
+
+use futures::StreamExt;
+use overturemaps::arrow::array::AsArray;
+use overturemaps::{BBox, Client, OvertureType};
+
+#[tokio::test]
+#[ignore = "needs network"]
+async fn live_catalog_query_and_gers() {
+    let client = Client::new().unwrap();
+    let latest = client.latest_release().await.unwrap();
+    assert!(client.releases().await.unwrap().contains(&latest));
+
+    // A few blocks in central London.
+    let bbox = BBox::new(-0.1300, 51.5050, -0.1250, 51.5080).unwrap();
+    let n = client
+        .query(OvertureType::Place)
+        .bbox(bbox)
+        .count()
+        .await
+        .unwrap();
+    assert!(n > 0, "expected places in central London");
+
+    // Take a real id from the same area, then look it up in the registry.
+    let mut stream = client
+        .query(OvertureType::Place)
+        .bbox(bbox)
+        .stream()
+        .await
+        .unwrap();
+    let geom = stream.schema().field_with_name("geometry").unwrap().clone();
+    assert_eq!(
+        geom.metadata()
+            .get("ARROW:extension:name")
+            .map(String::as_str),
+        Some("geoarrow.wkb")
+    );
+    let batch = stream.next().await.expect("a batch").unwrap();
+    let id = batch
+        .column_by_name("id")
+        .unwrap()
+        .as_string::<i32>()
+        .value(0)
+        .to_string();
+
+    let record = client
+        .gers_lookup(&id)
+        .await
+        .unwrap()
+        .expect("id in registry");
+    assert_eq!(record.id, id);
+    let feature = client.feature_by_id(&id).await.unwrap().expect("feature");
+    assert_eq!(feature.num_rows(), 1);
+}

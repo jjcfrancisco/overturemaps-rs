@@ -1,0 +1,143 @@
+# overturemaps
+
+Async Rust client for [Overture Maps](https://overturemaps.org) data. It is the Rust counterpart of [overturemaps-py](https://github.com/OvertureMaps/overturemaps-py).
+
+It can:
+
+- list releases and get the latest one
+- stream the features of one type inside a bounding box as Arrow `RecordBatch`es
+- count those features
+- look up a feature by GERS ID in the registry
+
+Output is Arrow only. Geometry stays as WKB, and the `geometry` field is tagged with the `geoarrow.wkb` extension name.
+
+## Install
+
+```toml
+[dependencies]
+overturemaps = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+futures = "0.3"
+```
+
+The crate re-exports `arrow` and `object_store`, so you don't need to match their versions yourself.
+
+Minimum supported Rust version: 1.88.
+
+## Examples
+
+### Releases
+
+```rust,no_run
+use overturemaps::Client;
+
+# async fn run() -> overturemaps::Result<()> {
+let client = Client::new()?;
+let latest = client.latest_release().await?;
+let all = client.releases().await?;
+# Ok(())
+# }
+```
+
+### Stream features in a bounding box
+
+```rust,no_run
+use futures::TryStreamExt;
+use overturemaps::{BBox, Client, OvertureType};
+
+# async fn run() -> overturemaps::Result<()> {
+let client = Client::new()?;
+let bbox = BBox::new(-0.13, 51.50, -0.12, 51.51)?; // xmin, ymin, xmax, ymax
+
+let mut stream = client
+    .query(OvertureType::Building)
+    .bbox(bbox)
+    .stream()
+    .await?;
+println!("schema: {:?}", stream.schema());
+while let Some(batch) = stream.try_next().await? {
+    println!("{} buildings", batch.num_rows());
+}
+# Ok(())
+# }
+```
+
+Use `.release("2026-12-16.0")` to query an older release. Leave out `.bbox(...)` to read every feature of the type, which is a lot of data for most types.
+
+### Count
+
+```rust,no_run
+# use overturemaps::{BBox, Client, OvertureType};
+# async fn run(client: Client, bbox: BBox) -> overturemaps::Result<()> {
+let n = client.query(OvertureType::Place).bbox(bbox).count().await?;
+# Ok(())
+# }
+```
+
+### GERS ID lookup
+
+```rust,no_run
+# use overturemaps::Client;
+# async fn run(client: Client) -> overturemaps::Result<()> {
+let id = "1520b195-c18e-4123-b21d-6782b9f3cb2f";
+if let Some(record) = client.gers_lookup(id).await? {
+    println!("{record:?}"); // version, first/last seen, bbox, data file path
+}
+if let Some(batch) = client.feature_by_id(id).await? {
+    println!("{batch:?}"); // one row, same schema as a query
+}
+# Ok(())
+# }
+```
+
+Both return `Ok(None)` when the ID isn't in the registry. `feature_by_id` also returns `None` when the feature was removed from the latest release.
+
+### Custom storage
+
+By default data is read anonymously from the public `overturemaps-us-west-2` S3 bucket, and the STAC catalog from <https://stac.overturemaps.org>. You can pass any `object_store` store instead, for example a local mirror:
+
+```rust,no_run
+use std::sync::Arc;
+use overturemaps::Client;
+use overturemaps::object_store::local::LocalFileSystem;
+
+# fn run() -> overturemaps::Result<()> {
+let client = Client::builder()
+    .data_store(Arc::new(LocalFileSystem::new_with_prefix("/data/overture")?))
+    .concurrency(8)
+    .build()?;
+# Ok(())
+# }
+```
+
+The data store root must match the bucket root, so keys look like `release/<release>/theme=<theme>/type=<type>/<file>.parquet` and `registry/<file>.parquet`. The STAC store root must hold `catalog.json` and `<release>/collections.parquet`.
+
+## How queries work
+
+Like overturemaps-py, a query reads the release's STAC index (`collections.parquet`), keeps the files of the requested type whose bbox overlaps the query, and reads only those. Inside each file it skips row groups using the `bbox` column statistics, then keeps rows whose `bbox` overlaps the query. Boxes that only touch at an edge don't count as overlapping.
+
+Files are read in parallel (4 at a time by default), so batches come back in no fixed order.
+
+A GERS lookup finds the registry file from the manifest in `catalog.json`, then uses row-group and page statistics on `id` to read only the part of the file that can hold the ID.
+
+## Not in v0.1
+
+- Writers (GeoParquet, GeoJSON and so on)
+- Decoded geometry or native GeoArrow arrays
+- Clipping to a division
+- Changelog queries
+- A CLI or a blocking API
+
+## Development
+
+```sh
+cargo test                            # offline, against small in-memory fixtures
+cargo test --test live -- --ignored   # against the real bucket and STAC catalog
+just ci                               # every CI check (needs just, cargo-deny and zizmor)
+```
+
+The live test and a fresh advisory check also run weekly in CI.
+
+## License
+
+MIT
