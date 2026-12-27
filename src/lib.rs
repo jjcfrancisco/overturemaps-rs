@@ -41,7 +41,9 @@ mod types;
 pub use arrow;
 pub use object_store;
 
-pub use client::{Client, ClientBuilder, DEFAULT_BUCKET, DEFAULT_REGION, DEFAULT_STAC_URL};
+pub use client::{
+    Client, ClientBuilder, DEFAULT_BUCKET, DEFAULT_CATALOG_TTL, DEFAULT_REGION, DEFAULT_STAC_URL,
+};
 pub use error::{Error, Result};
 pub use gers::GersRecord;
 pub use query::{FeatureStream, Query};

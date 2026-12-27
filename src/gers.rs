@@ -54,19 +54,33 @@ impl Client {
     ///
     /// Returns `Ok(None)` if the ID isn't in the registry. A feature that was
     /// removed from the latest release is still returned, with `path: None`.
+    ///
+    /// If the cached catalog points at a registry file that no longer exists
+    /// (a new release replaced it), the catalog is fetched again and the
+    /// lookup retried once.
     pub async fn gers_lookup(&self, id: &str) -> Result<Option<GersRecord>> {
         let id = id.to_lowercase();
+        match self.gers_lookup_once(&id).await {
+            Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
+                self.refresh().await;
+                self.gers_lookup_once(&id).await
+            }
+            other => other,
+        }
+    }
+
+    async fn gers_lookup_once(&self, id: &str) -> Result<Option<GersRecord>> {
         let catalog = self.catalog().await?;
         let registry = catalog
             .registry
             .as_ref()
             .ok_or_else(|| Error::Stac("catalog.json has no `registry` field".into()))?;
-        let Some(file) = find_manifest_file(&registry.manifest, &id) else {
+        let Some(file) = find_manifest_file(&registry.manifest, id) else {
             return Ok(None);
         };
         let key = Path::parse(format!("{}/{file}", registry.prefix))
             .map_err(object_store::Error::from)?;
-        let Some(batch) = read_by_id(self, key, &id, None).await? else {
+        let Some(batch) = read_by_id(self, key, id, None).await? else {
             return Ok(None);
         };
         record_from_batch(&batch, &catalog.latest).map(Some)

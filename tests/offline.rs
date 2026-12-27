@@ -1,6 +1,8 @@
 mod common;
 
-use common::{BUILDING_B, OLD_RELEASE, RELEASE, fixture};
+use std::time::Duration;
+
+use common::{BUILDING_B, OLD_RELEASE, RELEASE, catalog_json, fixture, put};
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
@@ -44,6 +46,49 @@ async fn lists_releases_and_latest() {
     let f = fixture().await;
     assert_eq!(f.client.releases().await.unwrap(), [OLD_RELEASE, RELEASE]);
     assert_eq!(f.client.latest_release().await.unwrap(), RELEASE);
+}
+
+#[tokio::test]
+async fn catalog_is_cached_until_ttl_or_refresh() {
+    let f = fixture().await;
+    let no_cache = overturemaps::Client::builder()
+        .data_store(f.data.clone())
+        .stac_store(f.stac.clone())
+        .catalog_ttl(Duration::ZERO)
+        .build()
+        .unwrap();
+    assert_eq!(f.client.latest_release().await.unwrap(), RELEASE);
+    assert_eq!(no_cache.latest_release().await.unwrap(), RELEASE);
+
+    let next = "2026-03-01.0";
+    put(&*f.stac, "catalog.json", catalog_json(next, &[]).into()).await;
+
+    assert_eq!(no_cache.latest_release().await.unwrap(), next);
+    assert_eq!(f.client.latest_release().await.unwrap(), RELEASE);
+    f.client.refresh().await;
+    assert_eq!(f.client.latest_release().await.unwrap(), next);
+}
+
+#[tokio::test]
+async fn gers_lookup_refetches_catalog_when_registry_file_is_gone() {
+    let f = fixture().await;
+    assert!(f.client.gers_lookup("a1").await.unwrap().is_some());
+
+    // A new release replaces the registry files and deletes the old ones.
+    let old = Path::parse("registry/reg-0.parquet").unwrap();
+    let bytes = f.data.get(&old).await.unwrap().bytes().await.unwrap();
+    put(&*f.data, "registry/reg-0-new.parquet", bytes).await;
+    f.data.delete(&old).await.unwrap();
+    let manifest = [("reg-0-new.parquet", "b1"), ("reg-1.parquet", "p1")];
+    put(
+        &*f.stac,
+        "catalog.json",
+        catalog_json(RELEASE, &manifest).into(),
+    )
+    .await;
+
+    let r = f.client.gers_lookup("a2").await.unwrap().unwrap();
+    assert_eq!(r.id, "a2");
 }
 
 #[tokio::test]

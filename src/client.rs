@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use crate::query::Query;
 use crate::stac::{self, Catalog, IndexEntry};
@@ -20,13 +21,17 @@ pub const DEFAULT_BUCKET: &str = "overturemaps-us-west-2";
 pub const DEFAULT_REGION: &str = "us-west-2";
 
 const DEFAULT_CONCURRENCY: usize = 4;
+/// How long a downloaded STAC catalog is reused before it's fetched again.
+pub const DEFAULT_CATALOG_TTL: Duration = Duration::from_secs(60 * 60);
 
 type IndexCell = Arc<OnceCell<Arc<Vec<IndexEntry>>>>;
 
 /// Client for Overture Maps data.
 ///
-/// Cheap to clone. The STAC catalog and each release's file index are
-/// downloaded once per client and shared by every clone.
+/// Cheap to clone. Every clone shares the same caches. The STAC catalog is
+/// cached for [`ClientBuilder::catalog_ttl`] (one hour by default), so a new
+/// release shows up without restarting. Each release's file index is cached
+/// for the client's lifetime, since a published release doesn't change.
 #[derive(Clone)]
 pub struct Client {
     pub(crate) inner: Arc<Inner>,
@@ -36,7 +41,8 @@ pub(crate) struct Inner {
     pub(crate) data: Arc<dyn ObjectStore>,
     stac: StacSource,
     pub(crate) concurrency: usize,
-    catalog: OnceCell<Arc<Catalog>>,
+    catalog: AsyncMutex<Option<(Instant, Arc<Catalog>)>>,
+    catalog_ttl: Duration,
     indexes: Mutex<HashMap<String, IndexCell>>,
 }
 
@@ -46,6 +52,7 @@ impl fmt::Debug for Client {
             .field("data", &self.inner.data.to_string())
             .field("stac", &self.inner.stac)
             .field("concurrency", &self.inner.concurrency)
+            .field("catalog_ttl", &self.inner.catalog_ttl)
             .finish()
     }
 }
@@ -77,20 +84,29 @@ impl Client {
         Query::new(self.clone(), overture_type)
     }
 
+    /// Drop the cached STAC catalog, so the next call fetches it again.
+    pub async fn refresh(&self) {
+        *self.inner.catalog.lock().await = None;
+    }
+
     pub(crate) async fn catalog(&self) -> Result<Arc<Catalog>> {
-        self.inner
-            .catalog
-            .get_or_try_init(|| async {
-                let bytes = self
-                    .inner
-                    .stac
-                    .fetch("catalog.json")
-                    .await?
-                    .ok_or_else(|| Error::Stac("catalog.json not found".into()))?;
-                Ok::<_, Error>(Arc::new(stac::parse_catalog(&bytes)?))
-            })
-            .await
-            .cloned()
+        // Holding the lock across the fetch means concurrent callers share
+        // one download.
+        let mut cached = self.inner.catalog.lock().await;
+        if let Some((fetched_at, catalog)) = &*cached
+            && fetched_at.elapsed() < self.inner.catalog_ttl
+        {
+            return Ok(Arc::clone(catalog));
+        }
+        let bytes = self
+            .inner
+            .stac
+            .fetch("catalog.json")
+            .await?
+            .ok_or_else(|| Error::Stac("catalog.json not found".into()))?;
+        let catalog = Arc::new(stac::parse_catalog(&bytes)?);
+        *cached = Some((Instant::now(), Arc::clone(&catalog)));
+        Ok(catalog)
     }
 
     pub(crate) async fn index(&self, release: &str) -> Result<Arc<Vec<IndexEntry>>> {
@@ -169,6 +185,7 @@ pub struct ClientBuilder {
     data: Option<Arc<dyn ObjectStore>>,
     stac: Option<Arc<dyn ObjectStore>>,
     concurrency: Option<usize>,
+    catalog_ttl: Option<Duration>,
 }
 
 impl fmt::Debug for ClientBuilder {
@@ -177,6 +194,7 @@ impl fmt::Debug for ClientBuilder {
             .field("data", &self.data.as_ref().map(|s| s.to_string()))
             .field("stac", &self.stac.as_ref().map(|s| s.to_string()))
             .field("concurrency", &self.concurrency)
+            .field("catalog_ttl", &self.catalog_ttl)
             .finish()
     }
 }
@@ -201,6 +219,13 @@ impl ClientBuilder {
     /// How many data files a query reads at once. Defaults to 4, minimum 1.
     pub fn concurrency(mut self, n: usize) -> Self {
         self.concurrency = Some(n.max(1));
+        self
+    }
+
+    /// How long to reuse the STAC catalog before fetching it again. Defaults
+    /// to [`DEFAULT_CATALOG_TTL`]. Use [`Duration::ZERO`] to fetch it on every call.
+    pub fn catalog_ttl(mut self, ttl: Duration) -> Self {
+        self.catalog_ttl = Some(ttl);
         self
     }
 
@@ -234,7 +259,8 @@ impl ClientBuilder {
                 data,
                 stac,
                 concurrency: self.concurrency.unwrap_or(DEFAULT_CONCURRENCY),
-                catalog: OnceCell::new(),
+                catalog: AsyncMutex::new(None),
+                catalog_ttl: self.catalog_ttl.unwrap_or(DEFAULT_CATALOG_TTL),
                 indexes: Mutex::new(HashMap::new()),
             }),
         })

@@ -36,13 +36,19 @@ pub const PLACE_P: &str = "release/2026-02-01.0/theme=places/type=place/p.parque
 pub struct Fixture {
     pub client: Client,
     pub data: Arc<InMemory>,
+    pub stac: Arc<InMemory>,
 }
 
 pub async fn fixture() -> Fixture {
     let data = Arc::new(InMemory::new());
     let stac = Arc::new(InMemory::new());
 
-    put(&*stac, "catalog.json", catalog_json().into()).await;
+    put(
+        &*stac,
+        "catalog.json",
+        catalog_json(RELEASE, &[("reg-0.parquet", "b1"), ("reg-1.parquet", "p1")]).into(),
+    )
+    .await;
     put(
         &*stac,
         &format!("{RELEASE}/collections.parquet"),
@@ -102,25 +108,31 @@ pub async fn fixture() -> Fixture {
 
     let client = Client::builder()
         .data_store(data.clone())
-        .stac_store(stac)
+        .stac_store(stac.clone())
         .concurrency(2)
         .build()
         .unwrap();
-    Fixture { client, data }
+    Fixture { client, data, stac }
 }
 
-async fn put(store: &dyn ObjectStore, key: &str, bytes: Bytes) {
+pub async fn put(store: &dyn ObjectStore, key: &str, bytes: Bytes) {
     store
         .put(&Path::parse(key).unwrap(), PutPayload::from(bytes))
         .await
         .unwrap();
 }
 
-fn catalog_json() -> String {
+/// `catalog.json` with this latest release and registry manifest of `(file, max_id)`.
+pub fn catalog_json(latest: &str, manifest: &[(&str, &str)]) -> String {
+    let manifest = manifest
+        .iter()
+        .map(|(file, max_id)| format!(r#"["{file}", "{max_id}"]"#))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         r#"{{
             "type": "Catalog",
-            "latest": "{RELEASE}",
+            "latest": "{latest}",
             "links": [
                 {{"rel": "root", "href": "https://stac.example/catalog.json"}},
                 {{"rel": "child", "href": "./{OLD_RELEASE}/catalog.json"}},
@@ -128,7 +140,7 @@ fn catalog_json() -> String {
             ],
             "registry": {{
                 "path": "s3://overturemaps-us-west-2/registry",
-                "manifest": [["reg-0.parquet", "b1"], ["reg-1.parquet", "p1"]]
+                "manifest": [{manifest}]
             }}
         }}"#
     )
