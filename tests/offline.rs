@@ -2,7 +2,13 @@ mod common;
 
 use std::time::Duration;
 
-use common::{BUILDING_B, OLD_RELEASE, RELEASE, catalog_json, fixture, put};
+use std::ops::Range;
+use std::sync::Arc;
+
+use common::{
+    BUILDING_A, BUILDING_B, OLD_RELEASE, RELEASE, Recording, catalog_json, fixture, put,
+    row_group_bytes,
+};
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
@@ -159,6 +165,65 @@ async fn output_has_no_per_file_schema_metadata() {
 
     let batch = f.client.feature_by_id("a2").await.unwrap().unwrap();
     assert!(batch.schema().metadata().is_empty());
+}
+
+fn overlaps(reads: &[Range<u64>], target: &Range<u64>) -> bool {
+    reads
+        .iter()
+        .any(|r| r.start < target.end && target.start < r.end)
+}
+
+/// A client over the fixture's data, recording every byte range it reads.
+async fn recording_client() -> (overturemaps::Client, Arc<Recording>, common::Fixture) {
+    let f = fixture().await;
+    let data = Arc::new(Recording::new(f.data.clone()));
+    let client = overturemaps::Client::builder()
+        .data_store(data.clone())
+        .stac_store(f.stac.clone())
+        .build()
+        .unwrap();
+    (client, data, f)
+}
+
+async fn file_bytes(f: &common::Fixture, key: &str) -> bytes::Bytes {
+    let path = Path::parse(key).unwrap();
+    f.data.get(&path).await.unwrap().bytes().await.unwrap()
+}
+
+#[tokio::test]
+async fn bbox_query_skips_row_groups_outside_the_bbox() {
+    let (client, data, f) = recording_client().await;
+    let file = file_bytes(&f, BUILDING_A).await;
+
+    let stream = client
+        .query(OvertureType::Building)
+        .bbox(bbox(0.0, 0.0, 3.0, 3.0))
+        .stream()
+        .await
+        .unwrap();
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    assert_eq!(ids(&batches), ["a1"]);
+
+    // Row group 0 holds a1, row group 1 holds a2 at (8, 8, 9, 9).
+    let reads = data.reads(BUILDING_A);
+    assert!(overlaps(&reads, &row_group_bytes(&file, 0)));
+    assert!(!overlaps(&reads, &row_group_bytes(&file, 1)), "{reads:?}");
+}
+
+#[tokio::test]
+async fn gers_lookup_skips_row_groups_without_the_id() {
+    let (client, data, f) = recording_client().await;
+    let key = "registry/reg-0.parquet";
+    let file = file_bytes(&f, key).await;
+
+    let r = client.gers_lookup("a2").await.unwrap().unwrap();
+    assert_eq!(r.id, "a2");
+
+    // Row groups hold a1, a2 and b1 in that order.
+    let reads = data.reads(key);
+    assert!(overlaps(&reads, &row_group_bytes(&file, 1)));
+    assert!(!overlaps(&reads, &row_group_bytes(&file, 0)), "{reads:?}");
+    assert!(!overlaps(&reads, &row_group_bytes(&file, 2)), "{reads:?}");
 }
 
 #[tokio::test]

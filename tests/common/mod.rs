@@ -12,12 +12,19 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::fmt;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use bytes::Bytes;
+use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use overturemaps::Client;
 use overturemaps::arrow::array::{
     Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
@@ -25,7 +32,8 @@ use overturemaps::arrow::array::{
 };
 use overturemaps::arrow::datatypes::{DataType, Field, Fields};
 use parquet::arrow::ArrowWriter;
-use parquet::file::properties::WriterProperties;
+use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
 pub const RELEASE: &str = "2026-02-01.0";
 pub const OLD_RELEASE: &str = "2026-01-01.0";
@@ -71,39 +79,47 @@ pub async fn fixture() -> Fixture {
     .await;
     put(&*data, PLACE_P, features(&[("p1", [5.0, 5.0, 5.0, 5.0])])).await;
 
+    // reg-0 has no page index, so only row-group statistics can skip rows.
+    // That keeps the row-group pruning test honest.
     put(
         &*data,
         "registry/reg-0.parquet",
-        registry(&[
-            (
-                "a1",
-                Some("theme=buildings/type=building/a.parquet"),
-                Some([1.0, 1.0, 2.0, 2.0]),
-            ),
-            (
-                "a2",
-                Some("theme=buildings/type=building/a.parquet"),
-                Some([8.0, 8.0, 9.0, 9.0]),
-            ),
-            (
-                "b1",
-                Some("theme=buildings/type=building/b.parquet"),
-                Some([21.0, 21.0, 22.0, 22.0]),
-            ),
-        ]),
+        registry(
+            EnabledStatistics::Chunk,
+            &[
+                (
+                    "a1",
+                    Some("theme=buildings/type=building/a.parquet"),
+                    Some([1.0, 1.0, 2.0, 2.0]),
+                ),
+                (
+                    "a2",
+                    Some("theme=buildings/type=building/a.parquet"),
+                    Some([8.0, 8.0, 9.0, 9.0]),
+                ),
+                (
+                    "b1",
+                    Some("theme=buildings/type=building/b.parquet"),
+                    Some([21.0, 21.0, 22.0, 22.0]),
+                ),
+            ],
+        ),
     )
     .await;
     put(
         &*data,
         "registry/reg-1.parquet",
-        registry(&[
-            ("gone", None, None),
-            (
-                "p1",
-                Some("/theme=places/type=place/p.parquet"),
-                Some([5.0, 5.0, 5.0, 5.0]),
-            ),
-        ]),
+        registry(
+            EnabledStatistics::Page,
+            &[
+                ("gone", None, None),
+                (
+                    "p1",
+                    Some("/theme=places/type=place/p.parquet"),
+                    Some([5.0, 5.0, 5.0, 5.0]),
+                ),
+            ],
+        ),
     )
     .await;
 
@@ -165,8 +181,13 @@ fn bbox_array(rows: &[Option<[f64; 4]>]) -> StructArray {
 }
 
 fn write(batch: &RecordBatch, row_group_size: usize) -> Bytes {
+    write_with(batch, row_group_size, EnabledStatistics::Page)
+}
+
+fn write_with(batch: &RecordBatch, row_group_size: usize, stats: EnabledStatistics) -> Bytes {
     let props = WriterProperties::builder()
         .set_max_row_group_row_count(Some(row_group_size))
+        .set_statistics_enabled(stats)
         .build();
     let mut buf = Vec::new();
     let mut w = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
@@ -205,7 +226,7 @@ fn features(rows: &[(&str, [f64; 4])]) -> Bytes {
 /// (id, path, bbox)
 type RegistryRow<'a> = (&'a str, Option<&'a str>, Option<[f64; 4]>);
 
-fn registry(rows: &[RegistryRow]) -> Bytes {
+fn registry(stats: EnabledStatistics, rows: &[RegistryRow]) -> Bytes {
     let n = rows.len();
     let batch = RecordBatch::try_from_iter([
         (
@@ -238,7 +259,7 @@ fn registry(rows: &[RegistryRow]) -> Bytes {
         ),
     ])
     .unwrap();
-    write(&batch, 1)
+    write_with(&batch, 1, stats)
 }
 
 fn index_parquet() -> Bytes {
@@ -317,4 +338,123 @@ fn index_parquet() -> Bytes {
     ])
     .unwrap();
     write(&batch, 1024)
+}
+
+/// Wraps a store and records every bounded byte range read from it, so tests
+/// can check which parts of a file were fetched.
+#[derive(Debug)]
+pub struct Recording {
+    inner: Arc<InMemory>,
+    reads: Mutex<Vec<(Path, Range<u64>)>>,
+}
+
+impl Recording {
+    pub fn new(inner: Arc<InMemory>) -> Self {
+        Self {
+            inner,
+            reads: Mutex::default(),
+        }
+    }
+
+    /// Byte ranges read from `key` so far.
+    pub fn reads(&self, key: &str) -> Vec<Range<u64>> {
+        self.reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.as_ref() == key)
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+
+    fn record(&self, location: &Path, range: Range<u64>) {
+        self.reads.lock().unwrap().push((location.clone(), range));
+    }
+}
+
+impl fmt::Display for Recording {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Recording({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Recording {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if let Some(GetRange::Bounded(r)) = &options.range {
+            self.record(location, r.clone());
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    // Overridden so ranges are recorded as asked for, not coalesced.
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        for r in ranges {
+            self.record(location, r.clone());
+        }
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Byte range of the column chunks of row group `rg` in a parquet file.
+pub fn row_group_bytes(file: &Bytes, rg: usize) -> Range<u64> {
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(file).unwrap();
+    let ranges = metadata
+        .row_group(rg)
+        .columns()
+        .iter()
+        .map(|c| c.byte_range())
+        .collect::<Vec<_>>();
+    let start = ranges.iter().map(|(s, _)| *s).min().unwrap();
+    let end = ranges.iter().map(|(s, l)| s + l).max().unwrap();
+    start..end
 }
