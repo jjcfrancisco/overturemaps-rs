@@ -21,7 +21,9 @@ use crate::{BBox, Error, Result};
 pub(crate) const GEOARROW_WKB: &str = "geoarrow.wkb";
 const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
 
-/// Tag the `geometry` field as `geoarrow.wkb`, keeping its other metadata.
+/// Tag the `geometry` field as `geoarrow.wkb`, keeping its other field
+/// metadata. Schema-level metadata (such as GeoParquet `geo`) describes one
+/// file only, so it is dropped.
 pub(crate) fn tag_geometry(schema: &Schema) -> SchemaRef {
     let fields = schema
         .fields()
@@ -38,7 +40,7 @@ pub(crate) fn tag_geometry(schema: &Schema) -> SchemaRef {
             }
         })
         .collect::<Vec<_>>();
-    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    Arc::new(Schema::new(fields))
 }
 
 /// Leaf column indices of `bbox.xmin`, `bbox.ymin`, `bbox.xmax`, `bbox.ymax`.

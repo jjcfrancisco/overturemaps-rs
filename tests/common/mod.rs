@@ -11,6 +11,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -193,6 +194,11 @@ fn features(rows: &[(&str, [f64; 4])]) -> Bytes {
         ("bbox", Arc::new(bbox) as ArrayRef),
     ])
     .unwrap();
+    // Per-file GeoParquet metadata, which must not leak into query output.
+    let ids = rows.iter().map(|(id, _)| *id).collect::<Vec<_>>().join(",");
+    let geo = HashMap::from([("geo".to_string(), format!(r#"{{"ids":"{ids}"}}"#))]);
+    let schema = batch.schema().as_ref().clone().with_metadata(geo);
+    let batch = batch.with_schema(Arc::new(schema)).unwrap();
     write(&batch, 1)
 }
 

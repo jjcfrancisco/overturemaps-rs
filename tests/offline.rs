@@ -142,6 +142,26 @@ async fn bbox_query_reads_only_overlapping_files_and_rows() {
 }
 
 #[tokio::test]
+async fn output_has_no_per_file_schema_metadata() {
+    let f = fixture().await;
+    let stream = f
+        .client
+        .query(OvertureType::Building)
+        .stream()
+        .await
+        .unwrap();
+    assert!(stream.schema().metadata().is_empty());
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    assert!(batches.len() > 1);
+    for b in &batches {
+        assert!(b.schema().metadata().is_empty());
+    }
+
+    let batch = f.client.feature_by_id("a2").await.unwrap().unwrap();
+    assert!(batch.schema().metadata().is_empty());
+}
+
+#[tokio::test]
 async fn query_without_bbox_returns_every_feature_of_the_type() {
     let f = fixture().await;
     let batches: Vec<RecordBatch> = f
