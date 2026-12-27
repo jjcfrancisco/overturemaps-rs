@@ -22,6 +22,14 @@ futures = "0.3"
 
 The crate re-exports `arrow` and `object_store`, so you don't need to match their versions yourself.
 
+### Optional features
+
+- `geo-types`: adds `BBox::try_from(rect)` for a [`geo_types::Rect`](https://docs.rs/geo-types/latest/geo_types/struct.Rect.html). The conversion goes through `BBox::new`, so NaN or infinite values are rejected.
+
+```toml
+overturemaps = { version = "0.1", features = ["geo-types"] }
+```
+
 Minimum supported Rust version: 1.88.
 
 ## Examples

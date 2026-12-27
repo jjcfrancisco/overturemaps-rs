@@ -28,6 +28,8 @@
 //! [`Client::builder`] to read from any other [`ObjectStore`](object_store::ObjectStore),
 //! such as a local mirror.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 mod client;
 mod error;
 mod filter;

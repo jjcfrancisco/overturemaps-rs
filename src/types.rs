@@ -174,6 +174,30 @@ impl BBox {
     }
 }
 
+/// Converts through [`BBox::new`], so non-finite values are rejected.
+///
+/// [`geo_types::Rect::new`] already orders each corner's coordinates, so a
+/// `Rect` never has inverted bounds.
+///
+/// ```
+/// use geo_types::{Rect, coord};
+/// use overturemaps::BBox;
+///
+/// let rect = Rect::new(coord! { x: -0.13, y: 51.50 }, coord! { x: -0.12, y: 51.51 });
+/// let bbox = BBox::try_from(rect).unwrap();
+/// assert_eq!(bbox.xmin(), -0.13);
+/// ```
+#[cfg(feature = "geo-types")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+impl TryFrom<geo_types::Rect<f64>> for BBox {
+    type Error = Error;
+
+    fn try_from(rect: geo_types::Rect<f64>) -> Result<Self> {
+        let (min, max) = (rect.min(), rect.max());
+        Self::new(min.x, min.y, max.x, max.y)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +228,25 @@ mod tests {
         assert!(a.intersects(&BBox::new(0.5, 0.5, 2.0, 2.0).unwrap()));
         assert!(!a.intersects(&BBox::new(1.0, 0.0, 2.0, 1.0).unwrap()));
         assert!(!a.intersects(&BBox::new(5.0, 5.0, 6.0, 6.0).unwrap()));
+    }
+
+    #[cfg(feature = "geo-types")]
+    #[test]
+    fn bbox_from_geo_types_rect() {
+        use geo_types::{Rect, coord};
+
+        let rect = Rect::new(coord! { x: 3.0, y: 4.0 }, coord! { x: 1.0, y: 2.0 });
+        assert_eq!(
+            BBox::try_from(rect).unwrap(),
+            BBox::new(1.0, 2.0, 3.0, 4.0).unwrap()
+        );
+
+        let rect = Rect::new(coord! { x: f64::NAN, y: 0.0 }, coord! { x: 1.0, y: 1.0 });
+        assert!(matches!(BBox::try_from(rect), Err(Error::InvalidBBox(_))));
+        let rect = Rect::new(
+            coord! { x: 0.0, y: 0.0 },
+            coord! { x: f64::INFINITY, y: 1.0 },
+        );
+        assert!(matches!(BBox::try_from(rect), Err(Error::InvalidBBox(_))));
     }
 }

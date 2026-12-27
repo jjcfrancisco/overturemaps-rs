@@ -18,18 +18,19 @@ fmt-check:
 
 clippy:
     cargo clippy --locked --all-targets -- -D warnings
+    cargo clippy --locked --all-targets --all-features -- -D warnings
 
 # Unit, integration and doc tests (offline)
 test:
-    cargo test --locked --all-targets
-    cargo test --locked --doc
+    cargo test --locked --all-targets --all-features
+    cargo test --locked --doc --all-features
 
 # Live smoke test against the real Overture bucket (needs network)
 test-live:
     cargo test --locked --test live -- --ignored --nocapture
 
 doc:
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 
 deny:
     cargo deny --locked check
@@ -37,7 +38,7 @@ deny:
 # Build on the minimum supported Rust version from Cargo.toml
 msrv:
     rustup toolchain install {{msrv}} --profile minimal --no-self-update
-    cargo +{{msrv}} build --locked --all-targets
+    cargo +{{msrv}} build --locked --all-targets --all-features
 
 publish-dry-run:
     cargo publish --locked --dry-run
