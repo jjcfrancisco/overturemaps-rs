@@ -165,7 +165,7 @@ impl BBox {
     }
 
     /// Whether the two boxes overlap. Boxes that only touch at an edge don't
-    /// count, the same test overturemaps-py uses.
+    /// count.
     pub fn intersects(&self, other: &BBox) -> bool {
         self.xmin < other.xmax
             && self.xmax > other.xmin

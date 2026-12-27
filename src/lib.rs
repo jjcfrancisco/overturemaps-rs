@@ -1,6 +1,5 @@
 //! Async Rust client for [Overture Maps](https://overturemaps.org) data.
 //!
-//! The Rust counterpart of [overturemaps-py](https://github.com/OvertureMaps/overturemaps-py).
 //! It lists releases, streams features of one type inside a bounding box as
 //! Arrow [`RecordBatch`](arrow::array::RecordBatch)es, counts them, and looks
 //! up features by GERS ID.

@@ -1,6 +1,6 @@
 # overturemaps
 
-Async Rust client for [Overture Maps](https://overturemaps.org) data. It is the Rust counterpart of [overturemaps-py](https://github.com/OvertureMaps/overturemaps-py).
+Async Rust client for [Overture Maps](https://overturemaps.org) data.
 
 It can:
 
@@ -31,12 +31,14 @@ Minimum supported Rust version: 1.88.
 ```rust,no_run
 use overturemaps::Client;
 
-# async fn run() -> overturemaps::Result<()> {
-let client = Client::new()?;
-let latest = client.latest_release().await?;
-let all = client.releases().await?;
-# Ok(())
-# }
+#[tokio::main]
+async fn main() -> overturemaps::Result<()> {
+    let client = Client::new()?;
+    let latest = client.latest_release().await?;
+    let all = client.releases().await?;
+    println!("latest {latest}, {} releases", all.len());
+    Ok(())
+}
 ```
 
 ### Stream features in a bounding box
@@ -45,21 +47,22 @@ let all = client.releases().await?;
 use futures::TryStreamExt;
 use overturemaps::{BBox, Client, OvertureType};
 
-# async fn run() -> overturemaps::Result<()> {
-let client = Client::new()?;
-let bbox = BBox::new(-0.13, 51.50, -0.12, 51.51)?; // xmin, ymin, xmax, ymax
+#[tokio::main]
+async fn main() -> overturemaps::Result<()> {
+    let client = Client::new()?;
+    let bbox = BBox::new(-0.13, 51.50, -0.12, 51.51)?; // xmin, ymin, xmax, ymax
 
-let mut stream = client
-    .query(OvertureType::Building)
-    .bbox(bbox)
-    .stream()
-    .await?;
-println!("schema: {:?}", stream.schema());
-while let Some(batch) = stream.try_next().await? {
-    println!("{} buildings", batch.num_rows());
+    let mut stream = client
+        .query(OvertureType::Building)
+        .bbox(bbox)
+        .stream()
+        .await?;
+    println!("schema: {:?}", stream.schema());
+    while let Some(batch) = stream.try_next().await? {
+        println!("{} buildings", batch.num_rows());
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
 Use `.release("2026-12-16.0")` to query an older release. Leave out `.bbox(...)` to read every feature of the type, which is a lot of data for most types.
@@ -67,27 +70,35 @@ Use `.release("2026-12-16.0")` to query an older release. Leave out `.bbox(...)`
 ### Count
 
 ```rust,no_run
-# use overturemaps::{BBox, Client, OvertureType};
-# async fn run(client: Client, bbox: BBox) -> overturemaps::Result<()> {
-let n = client.query(OvertureType::Place).bbox(bbox).count().await?;
-# Ok(())
-# }
+use overturemaps::{BBox, Client, OvertureType};
+
+#[tokio::main]
+async fn main() -> overturemaps::Result<()> {
+    let client = Client::new()?;
+    let bbox = BBox::new(-0.13, 51.50, -0.12, 51.51)?;
+    let n = client.query(OvertureType::Place).bbox(bbox).count().await?;
+    println!("{n} places");
+    Ok(())
+}
 ```
 
 ### GERS ID lookup
 
 ```rust,no_run
-# use overturemaps::Client;
-# async fn run(client: Client) -> overturemaps::Result<()> {
-let id = "1520b195-c18e-4123-b21d-6782b9f3cb2f";
-if let Some(record) = client.gers_lookup(id).await? {
-    println!("{record:?}"); // version, first/last seen, bbox, data file path
+use overturemaps::Client;
+
+#[tokio::main]
+async fn main() -> overturemaps::Result<()> {
+    let client = Client::new()?;
+    let id = "1520b195-c18e-4123-b21d-6782b9f3cb2f";
+    if let Some(record) = client.gers_lookup(id).await? {
+        println!("{record:?}"); // version, first/last seen, bbox, data file path
+    }
+    if let Some(batch) = client.feature_by_id(id).await? {
+        println!("{batch:?}"); // one row, same schema as a query
+    }
+    Ok(())
 }
-if let Some(batch) = client.feature_by_id(id).await? {
-    println!("{batch:?}"); // one row, same schema as a query
-}
-# Ok(())
-# }
 ```
 
 Both return `Ok(None)` when the ID isn't in the registry. `feature_by_id` also returns `None` when the feature was removed from the latest release.
@@ -101,42 +112,25 @@ use std::sync::Arc;
 use overturemaps::Client;
 use overturemaps::object_store::local::LocalFileSystem;
 
-# fn run() -> overturemaps::Result<()> {
-let client = Client::builder()
-    .data_store(Arc::new(LocalFileSystem::new_with_prefix("/data/overture")?))
-    .concurrency(8)
-    .build()?;
-# Ok(())
-# }
+fn main() -> overturemaps::Result<()> {
+    let client = Client::builder()
+        .data_store(Arc::new(LocalFileSystem::new_with_prefix("/data/overture")?))
+        .concurrency(8)
+        .build()?;
+    println!("{client:?}");
+    Ok(())
+}
 ```
 
 The data store root must match the bucket root, so keys look like `release/<release>/theme=<theme>/type=<type>/<file>.parquet` and `registry/<file>.parquet`. The STAC store root must hold `catalog.json` and `<release>/collections.parquet`.
 
 ## How queries work
 
-Like overturemaps-py, a query reads the release's STAC index (`collections.parquet`), keeps the files of the requested type whose bbox overlaps the query, and reads only those. Inside each file it skips row groups using the `bbox` column statistics, then keeps rows whose `bbox` overlaps the query. Boxes that only touch at an edge don't count as overlapping.
+A query reads the release's STAC index (`collections.parquet`), keeps the files of the requested type whose bbox overlaps the query, and reads only those. Inside each file it skips row groups using the `bbox` column statistics, then keeps rows whose `bbox` overlaps the query. Boxes that only touch at an edge don't count as overlapping.
 
 Files are read in parallel (4 at a time by default), so batches come back in no fixed order.
 
 A GERS lookup finds the registry file from the manifest in `catalog.json`, then uses row-group and page statistics on `id` to read only the part of the file that can hold the ID.
-
-## Not in v0.1
-
-- Writers (GeoParquet, GeoJSON and so on)
-- Decoded geometry or native GeoArrow arrays
-- Clipping to a division
-- Changelog queries
-- A CLI or a blocking API
-
-## Development
-
-```sh
-cargo test                            # offline, against small in-memory fixtures
-cargo test --test live -- --ignored   # against the real bucket and STAC catalog
-just ci                               # every CI check (needs just, cargo-deny and zizmor)
-```
-
-The live test and a fresh advisory check also run weekly in CI.
 
 ## License
 

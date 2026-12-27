@@ -1,7 +1,6 @@
 name: Release-plz
 
 # Disabled until the repo variable RELEASE_ENABLED is set to "true".
-# See the setup steps in the PR that added this file.
 # No workflow-level concurrency on purpose: a queued release run must never be
 # cancelled by a newer push, or a release could be skipped.
 on: # zizmor: ignore[concurrency-limits]
