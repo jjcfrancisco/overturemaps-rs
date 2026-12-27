@@ -92,6 +92,32 @@ async fn gers_lookup_refetches_catalog_when_registry_file_is_gone() {
 }
 
 #[tokio::test]
+async fn stalled_stac_response_times_out() {
+    // Accepts connections but never answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    let client = overturemaps::Client::builder()
+        .stac_url(format!("http://{addr}"))
+        .stac_timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), client.latest_release())
+        .await
+        .expect("request should time out on its own");
+    assert!(
+        matches!(&result, Err(Error::Http(e)) if e.is_timeout()),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn bbox_query_reads_only_overlapping_files_and_rows() {
     let f = fixture().await;
     // A read of building b would now fail, so success proves the file was skipped.

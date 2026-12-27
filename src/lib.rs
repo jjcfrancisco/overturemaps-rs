@@ -42,7 +42,8 @@ pub use arrow;
 pub use object_store;
 
 pub use client::{
-    Client, ClientBuilder, DEFAULT_BUCKET, DEFAULT_CATALOG_TTL, DEFAULT_REGION, DEFAULT_STAC_URL,
+    Client, ClientBuilder, DEFAULT_BUCKET, DEFAULT_CATALOG_TTL, DEFAULT_REGION,
+    DEFAULT_STAC_TIMEOUT, DEFAULT_STAC_URL,
 };
 pub use error::{Error, Result};
 pub use gers::GersRecord;

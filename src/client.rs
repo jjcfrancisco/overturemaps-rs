@@ -23,6 +23,8 @@ pub const DEFAULT_REGION: &str = "us-west-2";
 const DEFAULT_CONCURRENCY: usize = 4;
 /// How long a downloaded STAC catalog is reused before it's fetched again.
 pub const DEFAULT_CATALOG_TTL: Duration = Duration::from_secs(60 * 60);
+/// Connect and read timeout for STAC requests over HTTP.
+pub const DEFAULT_STAC_TIMEOUT: Duration = Duration::from_secs(30);
 
 type IndexCell = Arc<OnceCell<Arc<Vec<IndexEntry>>>>;
 
@@ -186,6 +188,8 @@ pub struct ClientBuilder {
     stac: Option<Arc<dyn ObjectStore>>,
     concurrency: Option<usize>,
     catalog_ttl: Option<Duration>,
+    stac_url: Option<String>,
+    stac_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for ClientBuilder {
@@ -195,6 +199,8 @@ impl fmt::Debug for ClientBuilder {
             .field("stac", &self.stac.as_ref().map(|s| s.to_string()))
             .field("concurrency", &self.concurrency)
             .field("catalog_ttl", &self.catalog_ttl)
+            .field("stac_url", &self.stac_url)
+            .field("stac_timeout", &self.stac_timeout)
             .finish()
     }
 }
@@ -210,9 +216,24 @@ impl ClientBuilder {
 
     /// Store for the STAC catalog. Its root must hold `catalog.json` and
     /// `<release>/collections.parquet`. Defaults to plain HTTPS requests to
-    /// [`DEFAULT_STAC_URL`].
+    /// [`DEFAULT_STAC_URL`]. When set, [`Self::stac_url`] and
+    /// [`Self::stac_timeout`] are ignored.
     pub fn stac_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
         self.stac = Some(store);
+        self
+    }
+
+    /// Base URL of the STAC catalog over HTTP(S). Defaults to [`DEFAULT_STAC_URL`].
+    pub fn stac_url(mut self, url: impl Into<String>) -> Self {
+        self.stac_url = Some(url.into().trim_end_matches('/').to_string());
+        self
+    }
+
+    /// Timeout for connecting to the STAC host and for each read of the
+    /// response, so a stalled response fails instead of hanging. A slow but
+    /// steady download is not cut off. Defaults to [`DEFAULT_STAC_TIMEOUT`].
+    pub fn stac_timeout(mut self, timeout: Duration) -> Self {
+        self.stac_timeout = Some(timeout);
         self
     }
 
@@ -240,6 +261,7 @@ impl ClientBuilder {
                     .build()?,
             ),
         };
+        let timeout = self.stac_timeout.unwrap_or(DEFAULT_STAC_TIMEOUT);
         let stac = match self.stac {
             Some(s) => StacSource::Store(s),
             None => StacSource::Http {
@@ -250,8 +272,12 @@ impl ClientBuilder {
                         "-rs/",
                         env!("CARGO_PKG_VERSION")
                     ))
+                    .connect_timeout(timeout)
+                    .read_timeout(timeout)
                     .build()?,
-                base_url: DEFAULT_STAC_URL.to_string(),
+                base_url: self
+                    .stac_url
+                    .unwrap_or_else(|| DEFAULT_STAC_URL.to_string()),
             },
         };
         Ok(Client {
