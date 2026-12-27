@@ -7,6 +7,10 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
+      # Must move together. Listed first so it wins over the group below and
+      # takes major bumps too.
+      arrow:
+        patterns: ["arrow", "arrow-*", "parquet", "object_store"]
       cargo:
         patterns: ["*"]
         update-types: ["minor", "patch"]
