@@ -260,6 +260,45 @@ mod tests {
     }
 
     #[test]
+    fn prunes_row_groups_with_float32_bbox_statistics() {
+        use arrow::array::Float32Array;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::ParquetMetaDataReader;
+        use parquet::file::properties::WriterProperties;
+
+        // One box per group: disjoint, overlapping, and touching the east edge.
+        let rows = [
+            [-2.0_f32, 1.0, -1.0, 2.0],
+            [1.0, 1.0, 2.0, 2.0],
+            [5.0, 1.0, 6.0, 2.0],
+        ];
+        let fields = Fields::from(
+            ["xmin", "ymin", "xmax", "ymax"]
+                .map(|n| Field::new(n, DataType::Float32, false))
+                .to_vec(),
+        );
+        let col = |i: usize| -> ArrayRef {
+            Arc::new(Float32Array::from_iter_values(rows.iter().map(|b| b[i])))
+        };
+        let bbox = StructArray::new(fields, (0..4).map(col).collect(), None);
+        let batch = RecordBatch::try_from_iter([("bbox", Arc::new(bbox) as ArrayRef)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(buf))
+            .unwrap();
+        let leaves = bbox_leaves(metadata.file_metadata().schema_descr()).unwrap();
+        let query = BBox::new(0.0, 0.0, 5.0, 5.0).unwrap();
+        assert_eq!(prune_by_bbox(&metadata, leaves, &query, true), vec![1]);
+        assert_eq!(prune_by_bbox(&metadata, leaves, &query, false), vec![1, 2]);
+    }
+
+    #[test]
     fn page_selection_keeps_only_pages_that_may_hold_the_id() {
         use parquet::arrow::ArrowWriter;
         use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
