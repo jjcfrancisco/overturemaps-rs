@@ -45,6 +45,17 @@ pub enum Error {
         overture_type: OvertureType,
         release: String,
     },
+
+    /// [`Query::columns`](crate::Query::columns) was called with an empty list.
+    #[error("column selection must not be empty")]
+    EmptyColumns,
+
+    /// A column passed to [`Query::columns`](crate::Query::columns) does not exist in the schema.
+    #[error("{overture_type} schema has no column {column:?}")]
+    UnknownColumn {
+        overture_type: OvertureType,
+        column: String,
+    },
 }
 
 /// Result type used throughout this crate.

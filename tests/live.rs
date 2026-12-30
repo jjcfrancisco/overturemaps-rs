@@ -52,4 +52,19 @@ async fn live_catalog_query_and_gers() {
     assert_eq!(record.id, id);
     let feature = client.feature_by_id(&id).await.unwrap().expect("feature");
     assert_eq!(feature.num_rows(), 1);
+
+    let projected = client
+        .query(OvertureType::Place)
+        .bbox(bbox)
+        .columns(["id", "names.primary"])
+        .stream()
+        .await
+        .unwrap();
+    let projected_schema = projected.schema();
+    let names: Vec<&str> = projected_schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert_eq!(names, ["id", "names"]);
 }
