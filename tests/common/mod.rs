@@ -27,8 +27,8 @@ use object_store::{
 };
 use overturemaps::Client;
 use overturemaps::arrow::array::{
-    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
-    StructArray,
+    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array, MapBuilder, RecordBatch,
+    StringArray, StringBuilder, StructArray,
 };
 use overturemaps::arrow::datatypes::{DataType, Field, Fields};
 use parquet::arrow::ArrowWriter;
@@ -209,10 +209,29 @@ fn features(rows: &[(&str, [f64; 4])]) -> Bytes {
     let ids = StringArray::from_iter_values(rows.iter().map(|(id, _)| *id));
     let geoms = BinaryArray::from_iter_values(rows.iter().map(|(_, b)| wkb_point(*b)));
     let bbox = bbox_array(&rows.iter().map(|(_, b)| Some(*b)).collect::<Vec<_>>());
+    let primary = StringArray::from_iter_values(rows.iter().map(|(id, _)| format!("Name {id}")));
+    let mut common = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+    for (id, _) in rows {
+        common.keys().append_value("en");
+        common.values().append_value(format!("Common {id}"));
+        common.append(true).unwrap();
+    }
+    let common = common.finish();
+    let names = StructArray::from(vec![
+        (
+            Arc::new(Field::new("primary", DataType::Utf8, true)),
+            Arc::new(primary) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("common", common.data_type().clone(), true)),
+            Arc::new(common) as ArrayRef,
+        ),
+    ]);
     let batch = RecordBatch::try_from_iter([
         ("id", Arc::new(ids) as ArrayRef),
         ("geometry", Arc::new(geoms) as ArrayRef),
         ("bbox", Arc::new(bbox) as ArrayRef),
+        ("names", Arc::new(names) as ArrayRef),
     ])
     .unwrap();
     // Per-file GeoParquet metadata, which must not leak into query output.
@@ -457,4 +476,19 @@ pub fn row_group_bytes(file: &Bytes, rg: usize) -> Range<u64> {
     let start = ranges.iter().map(|(s, _)| *s).min().unwrap();
     let end = ranges.iter().map(|(s, l)| s + l).max().unwrap();
     start..end
+}
+
+/// Byte range of one leaf column chunk (by dot-joined path) in row group `rg`.
+pub fn column_bytes(file: &Bytes, rg: usize, dotted_path: &str) -> Range<u64> {
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(file).unwrap();
+    let cols = metadata.file_metadata().schema_descr().columns();
+    let leaf = cols
+        .iter()
+        .position(|c| c.path().string() == dotted_path)
+        .unwrap_or_else(|| {
+            let have: Vec<_> = cols.iter().map(|c| c.path().string()).collect();
+            panic!("no parquet leaf {dotted_path:?} in {have:?}")
+        });
+    let (start, len) = metadata.row_group(rg).column(leaf).byte_range();
+    start..start + len
 }

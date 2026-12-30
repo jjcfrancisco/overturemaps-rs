@@ -73,7 +73,7 @@ async fn main() -> overturemaps::Result<()> {
 }
 ```
 
-Use `.release("2026-12-16.0")` to query an older release. Leave out `.bbox(...)` to read every feature of the type, which is a lot of data for most types.
+Use `.columns(["id", "names.primary"])` to fetch only the columns or struct fields you need, skipping `geometry` and other unused columns. Use `.release("2026-12-16.0")` to query an older release. Leave out `.bbox(...)` to read every feature of the type, which is a lot of data for most types.
 
 ### Count
 

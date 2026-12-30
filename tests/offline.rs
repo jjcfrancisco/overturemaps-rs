@@ -6,8 +6,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use common::{
-    BUILDING_A, BUILDING_B, OLD_RELEASE, RELEASE, Recording, catalog_json, fixture, put,
-    row_group_bytes,
+    BUILDING_A, BUILDING_B, OLD_RELEASE, RELEASE, Recording, catalog_json, column_bytes, fixture,
+    put, row_group_bytes,
 };
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
@@ -362,4 +362,134 @@ async fn feature_by_id_reads_the_row() {
 
     let batch = f.client.feature_by_id("P1").await.unwrap().unwrap();
     assert_eq!(ids(&[batch]), ["p1"]);
+}
+
+#[tokio::test]
+async fn column_selection_skips_unselected_bytes_and_narrows_structs() {
+    let (client, data, f) = recording_client().await;
+    let file = file_bytes(&f, BUILDING_A).await;
+
+    // Request nested `names.primary` before `id`, without `geometry` or `bbox`.
+    let stream = client
+        .query(OvertureType::Building)
+        .bbox(bbox(0.0, 0.0, 3.0, 3.0))
+        .columns(["names.primary", "id"])
+        .stream()
+        .await
+        .unwrap();
+
+    // Schema stays in file column order (`id`, then narrowed `names`), with no metadata.
+    let schema = stream.schema();
+    assert!(schema.metadata().is_empty());
+    let field_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(field_names, ["id", "names"]);
+    let overturemaps::arrow::datatypes::DataType::Struct(names_fields) =
+        schema.field(1).data_type()
+    else {
+        panic!("expected Struct for names");
+    };
+    let sub_names: Vec<&str> = names_fields.iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(sub_names, ["primary"]);
+
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    assert_eq!(ids(&batches), ["a1"]);
+    let primary = batches[0]
+        .column_by_name("names")
+        .unwrap()
+        .as_struct()
+        .column_by_name("primary")
+        .unwrap()
+        .as_string::<i32>()
+        .value(0);
+    assert_eq!(primary, "Name a1");
+
+    // `id`, `bbox.*` (for the row filter) and `names.primary` are read in row group 0.
+    // `geometry`, `names.common.*`, and row group 1 are never fetched.
+    let reads = data.reads(BUILDING_A);
+    assert!(overlaps(&reads, &column_bytes(&file, 0, "id")));
+    assert!(overlaps(&reads, &column_bytes(&file, 0, "bbox.xmin")));
+    assert!(overlaps(&reads, &column_bytes(&file, 0, "names.primary")));
+    assert!(
+        !overlaps(&reads, &column_bytes(&file, 0, "geometry")),
+        "{reads:?}"
+    );
+    assert!(
+        !overlaps(&reads, &column_bytes(&file, 0, "names.common.entries.key")),
+        "{reads:?}"
+    );
+    assert!(
+        !overlaps(
+            &reads,
+            &column_bytes(&file, 0, "names.common.entries.value")
+        ),
+        "{reads:?}"
+    );
+    assert!(!overlaps(&reads, &row_group_bytes(&file, 1)), "{reads:?}");
+}
+
+#[tokio::test]
+async fn column_selection_tags_geometry_and_handles_empty_matches() {
+    let f = fixture().await;
+
+    // Selecting `geometry` preserves the `geoarrow.wkb` extension tag.
+    let stream = f
+        .client
+        .query(OvertureType::Building)
+        .columns(["geometry", "id"])
+        .stream()
+        .await
+        .unwrap();
+    assert_geoarrow(&stream.schema());
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    assert_eq!(ids(&batches), ["a1", "a2", "b1"]);
+    for b in &batches {
+        assert_geoarrow(&b.schema());
+    }
+
+    // Non-overlapping bbox still returns the projected schema on an empty stream.
+    let empty = f
+        .client
+        .query(OvertureType::Building)
+        .bbox(bbox(50.0, 50.0, 60.0, 60.0))
+        .columns(vec!["id".to_string()])
+        .stream()
+        .await
+        .unwrap();
+    let schema = empty.schema();
+    let field_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(field_names, ["id"]);
+    let batches: Vec<RecordBatch> = empty.try_collect().await.unwrap();
+    assert!(batches.is_empty());
+}
+
+#[tokio::test]
+async fn column_selection_rejects_empty_and_unknown_columns() {
+    let f = fixture().await;
+
+    let empty: &[&str] = &[];
+    let empty_q = f.client.query(OvertureType::Building).columns(empty);
+    assert!(matches!(
+        empty_q.clone().stream().await,
+        Err(Error::EmptyColumns)
+    ));
+    assert!(matches!(empty_q.count().await, Err(Error::EmptyColumns)));
+
+    let cols: &[&str] = &["id", "categories"];
+    let err = f
+        .client
+        .query(OvertureType::Building)
+        .columns(cols)
+        .stream()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::UnknownColumn {
+                overture_type: OvertureType::Building,
+                column,
+            } if column == "categories"
+        ),
+        "{err}"
+    );
 }

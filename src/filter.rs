@@ -1,12 +1,13 @@
 //! Parquet row-group pruning, row filters and schema tagging shared by
 //! queries and GERS lookups.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, BooleanArray, Float64Array, RecordBatch, StringArray};
 use arrow::compute::kernels::cmp::{eq, gt, lt};
 use arrow::compute::{and, cast, prep_null_mask_filter};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection, RowSelector};
@@ -16,7 +17,7 @@ use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
 
 use crate::stac::bbox_columns;
-use crate::{BBox, Error, Result};
+use crate::{BBox, Error, OvertureType, Result};
 
 pub(crate) const GEOARROW_WKB: &str = "geoarrow.wkb";
 const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
@@ -41,6 +42,97 @@ pub(crate) fn tag_geometry(schema: &Schema) -> SchemaRef {
         })
         .collect::<Vec<_>>();
     Arc::new(Schema::new(fields))
+}
+
+/// Build a [`ProjectionMask`] for the requested column paths (top-level or
+/// dotted struct fields such as `"names.primary"`), validating every path
+/// against `schema`.
+pub(crate) fn projection_mask(
+    schema: &Schema,
+    parquet_schema: &SchemaDescriptor,
+    overture_type: OvertureType,
+    columns: &[String],
+) -> Result<ProjectionMask> {
+    if columns.is_empty() {
+        return Err(Error::EmptyColumns);
+    }
+    let total_leaves: usize = schema.fields().iter().map(|f| field_leaf_count(f)).sum();
+    if total_leaves != parquet_schema.num_columns() {
+        return Err(Error::Stac(
+            "parquet and Arrow leaf column counts do not match".into(),
+        ));
+    }
+    let mut leaves = Vec::new();
+    for col in columns {
+        let range = leaf_range(schema, col).ok_or_else(|| Error::UnknownColumn {
+            overture_type,
+            column: col.clone(),
+        })?;
+        leaves.extend(range);
+    }
+    Ok(ProjectionMask::leaves(parquet_schema, leaves))
+}
+
+/// Narrow `schema` to the leaves kept by `mask`, tag `geometry` when kept, and
+/// drop file-level metadata.
+pub(crate) fn projected_schema(schema: &Schema, mask: &ProjectionMask) -> SchemaRef {
+    let fields = schema
+        .fields()
+        .filter_leaves(|idx, _| mask.leaf_included(idx));
+    tag_geometry(&Schema::new(fields))
+}
+
+fn leaf_range(schema: &Schema, col: &str) -> Option<Range<usize>> {
+    let mut parts = col.split('.');
+    let first = parts.next().filter(|p| !p.is_empty())?;
+    let (mut field, mut start) = find_in_fields(schema.fields(), first, 0)?;
+    for part in parts {
+        if part.is_empty() {
+            return None;
+        }
+        let DataType::Struct(children) = inner_data_type(field) else {
+            return None;
+        };
+        (field, start) = find_in_fields(children, part, start)?;
+    }
+    Some(start..start + field_leaf_count(field))
+}
+
+fn find_in_fields<'a>(
+    fields: &'a Fields,
+    name: &str,
+    mut offset: usize,
+) -> Option<(&'a Field, usize)> {
+    for f in fields {
+        if f.name() == name {
+            return Some((f, offset));
+        }
+        offset += field_leaf_count(f);
+    }
+    None
+}
+
+fn inner_data_type(field: &Field) -> &DataType {
+    match field.data_type() {
+        DataType::Dictionary(_, v) => v.as_ref(),
+        DataType::RunEndEncoded(_, v) => v.data_type(),
+        d => d,
+    }
+}
+
+/// Leaf count matching [`Fields::filter_leaves`].
+fn field_leaf_count(field: &Field) -> usize {
+    match inner_data_type(field) {
+        DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::ListView(child)
+        | DataType::LargeListView(child)
+        | DataType::Map(child, _)
+        | DataType::FixedSizeList(child, _) => field_leaf_count(child),
+        DataType::Struct(fields) => fields.iter().map(|f| field_leaf_count(f)).sum(),
+        DataType::Union(fields, _) => fields.iter().map(|(_, f)| field_leaf_count(f)).sum(),
+        _ => 1,
+    }
 }
 
 /// Leaf column indices of `bbox.xmin`, `bbox.ymin`, `bbox.xmax`, `bbox.ymax`.
@@ -332,5 +424,105 @@ mod tests {
         assert_eq!(selected(&[1], "j"), [(true, 2), (false, 2), (true, 2)]);
         assert_eq!(selected(&[0, 1], "c"), [(true, 2), (false, 2), (true, 8)]);
         assert_eq!(selected(&[0], "zz"), [(true, 6)]);
+    }
+
+    #[test]
+    fn projection_mask_resolves_nested_structs_and_rejects_bad_paths() {
+        use arrow::array::{ListBuilder, MapBuilder, StringBuilder};
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let mut map = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        map.keys().append_value("en");
+        map.values().append_value("London");
+        map.append(true).unwrap();
+
+        let mut rules = ListBuilder::new(StringBuilder::new());
+        rules.values().append_value("official");
+        rules.append(true);
+
+        let names = StructArray::from(vec![
+            (
+                Arc::new(Field::new("primary", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec!["London"])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    "common",
+                    map.finish_cloned().data_type().clone(),
+                    true,
+                )),
+                Arc::new(map.finish()) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    "rules",
+                    rules.finish_cloned().data_type().clone(),
+                    true,
+                )),
+                Arc::new(rules.finish()) as ArrayRef,
+            ),
+        ]);
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(StringArray::from(vec!["1"])) as ArrayRef),
+            ("names", Arc::new(names) as ArrayRef),
+        ])
+        .unwrap();
+
+        let mut buf = Vec::new();
+        let mut w = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(buf)).unwrap();
+        let schema = builder.schema();
+        let pq = builder.parquet_schema();
+
+        let cols = |c: &[&str]| c.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let included = |c: &[&str]| {
+            let mask = projection_mask(schema, pq, OvertureType::Place, &cols(c)).unwrap();
+            (0..pq.num_columns())
+                .map(|i| mask.leaf_included(i))
+                .collect::<Vec<_>>()
+        };
+
+        // Leaves: 0=id, 1=names.primary, 2=names.common.key, 3=names.common.value, 4=names.rules
+        assert_eq!(
+            included(&["names.primary", "id"]),
+            [true, true, false, false, false]
+        );
+        assert_eq!(
+            included(&["names.common"]),
+            [false, false, true, true, false]
+        );
+        assert_eq!(included(&["names"]), [false, true, true, true, true]);
+        assert_eq!(included(&["id", "id"]), [true, false, false, false, false]);
+
+        assert!(matches!(
+            projection_mask(schema, pq, OvertureType::Place, &[]),
+            Err(Error::EmptyColumns)
+        ));
+        for bad in [
+            "missing",
+            "names.missing",
+            "id.sub",
+            "names.common.key",
+            "names.rules.item",
+            "",
+            "names.",
+            ".id",
+            "names..primary",
+        ] {
+            let err = projection_mask(schema, pq, OvertureType::Place, &cols(&[bad])).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    Error::UnknownColumn {
+                        overture_type: OvertureType::Place,
+                        column,
+                    } if column == bad
+                ),
+                "unexpected error for {bad:?}: {err:?}"
+            );
+        }
     }
 }
