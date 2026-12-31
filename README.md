@@ -32,6 +32,18 @@ overturemaps = { version = "0.1", features = ["geo-types"] }
 
 Minimum supported Rust version: 1.88.
 
+### WebAssembly (`wasm32-unknown-unknown`)
+
+`overturemaps` compiles for `wasm32-unknown-unknown` for Rust Wasm apps in browsers or Web Workers and for Cloudflare `workers-rs`. On `wasm32`, you do not need `tokio` in your own dependencies:
+
+```toml
+[dependencies]
+overturemaps = "0.1"
+futures = "0.3"
+```
+
+STAC catalog fetches and S3 Parquet byte-range reads go through the host `fetch` API. On macOS, Apple's `/usr/bin/ar` cannot index Wasm object files from `zstd-sys`, so point Cargo at `llvm-ar` (for example `AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar`) when linking a `.wasm` binary.
+
 ## Examples
 
 ### Releases

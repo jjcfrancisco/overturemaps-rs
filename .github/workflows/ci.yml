@@ -32,6 +32,26 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+  wasm:
+    name: Wasm (wasm32-unknown-unknown)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - run: cargo clippy --locked --target wasm32-unknown-unknown --all-targets --all-features -- -D warnings
+      - name: Run wasm32 tests in Node.js
+        run: |
+          wbg_ver=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          cargo install --locked wasm-bindgen-cli --version "$wbg_ver"
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+            cargo test --locked --target wasm32-unknown-unknown --test wasm
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -78,10 +98,11 @@ jobs:
         run: |
           msrv=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)
           echo "MSRV is $msrv"
-          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          rustup toolchain install "$msrv" --profile minimal --target wasm32-unknown-unknown --no-self-update
           rustup default "$msrv"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked --all-targets --all-features
+      - run: cargo check --locked --target wasm32-unknown-unknown --all-targets --all-features
 
   deny:
     name: cargo-deny
@@ -126,7 +147,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [lint, test, doc, msrv, deny, publish-dry-run, zizmor]
+    needs: [lint, wasm, test, doc, msrv, deny, publish-dry-run, zizmor]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
