@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/jjcfrancisco/overturemaps-rs/compare/v0.1.4...v0.1.5) - 2026-12-31
+
+### Added
+
+- add wasm32-unknown-unknown support
+
+### Fixed
+
+- *(wasm)* enforce S3 request timeouts and test ranged fetch
+
 ## [0.1.4](https://github.com/jjcfrancisco/overturemaps-rs/compare/v0.1.3...v0.1.4) - 2026-12-30
 
 ### Added
