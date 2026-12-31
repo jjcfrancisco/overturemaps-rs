@@ -1443,6 +1443,9 @@ dependencies = [
  "futures",
  "geo-types",
  "getrandom 0.4.4",
+ "http",
+ "http-body",
+ "http-body-util",
  "js-sys",
  "object_store",
  "parquet",
@@ -1451,6 +1454,8 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "web-time",
 ]

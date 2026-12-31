@@ -28,11 +28,17 @@ object_store = { version = "0.14", features = ["aws"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "brotli"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
 getrandom = { version = "0.4", features = ["wasm_js"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
 js-sys = "0.3"
 object_store = { version = "0.14", default-features = false, features = ["aws-base", "reqwest"] }
-reqwest = { version = "0.13", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 web-time = "1.1"
 
 [features]

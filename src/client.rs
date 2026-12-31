@@ -175,7 +175,7 @@ impl StacSource {
             } => {
                 let req = client.get(format!("{base_url}/{key}"));
                 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-                let req = req.timeout((*timeout).min(Duration::from_millis(i32::MAX as u64)));
+                let req = req.timeout(clamp_wasm_timeout(*timeout));
                 let resp = req.send().await?;
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
                     return Ok(None);
@@ -317,18 +317,258 @@ fn default_stac_http(base_url: String, timeout: Duration) -> Result<StacSource> 
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-#[derive(Debug)]
-struct WasmHttpConnector {
-    client: reqwest::Client,
+fn clamp_wasm_timeout(timeout: Duration) -> Duration {
+    // Browser and Worker `setTimeout` delays are signed 32-bit milliseconds.
+    timeout.min(Duration::from_millis(i32::MAX as u64))
 }
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[derive(Debug)]
+struct WasmTimedOut;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl fmt::Display for WasmTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("operation timed out")
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl std::error::Error for WasmTimedOut {}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+struct WasmDeadline {
+    timer_id: Option<wasm_bindgen::JsValue>,
+    _callback: Option<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+    rx: futures::channel::oneshot::Receiver<()>,
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl WasmDeadline {
+    fn new(timeout: Option<Duration>) -> Self {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen::closure::Closure;
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let Some(timeout) = timeout else {
+            let keep_tx = Closure::once(move || drop(tx));
+            return Self {
+                timer_id: None,
+                _callback: Some(keep_tx),
+                rx,
+            };
+        };
+        let ms = clamp_wasm_timeout(timeout).as_millis() as i32;
+        let callback = Closure::once(move || {
+            let _ = tx.send(());
+        });
+        let global = js_sys::global();
+        let timer_id = js_sys::Reflect::get(&global, &"setTimeout".into())
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| {
+                f.call2(
+                    &global,
+                    callback.as_ref().unchecked_ref(),
+                    &wasm_bindgen::JsValue::from_f64(f64::from(ms)),
+                )
+                .ok()
+            });
+        Self {
+            timer_id,
+            _callback: Some(callback),
+            rx,
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl Drop for WasmDeadline {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+
+        if let Some(id) = self.timer_id.take() {
+            let global = js_sys::global();
+            if let Ok(f) = js_sys::Reflect::get(&global, &"clearTimeout".into())
+                && let Ok(clear) = f.dyn_into::<js_sys::Function>()
+            {
+                let _ = clear.call1(&global, &id);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn wasm_http_error(e: reqwest::Error) -> object_store::client::HttpError {
+    use object_store::client::{HttpError, HttpErrorKind};
+
+    let kind = if e.is_timeout() || e.to_string().contains("TimedOut") {
+        HttpErrorKind::Timeout
+    } else if e.is_decode() {
+        HttpErrorKind::Decode
+    } else {
+        HttpErrorKind::Unknown
+    };
+    HttpError::new(kind, e.without_url())
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[derive(Debug)]
+struct WasmHttpService {
+    client: reqwest::Client,
+    timeout: Option<Duration>,
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[async_trait::async_trait]
+impl object_store::client::HttpService for WasmHttpService {
+    async fn call(
+        &self,
+        req: object_store::client::HttpRequest,
+    ) -> std::result::Result<object_store::client::HttpResponse, object_store::client::HttpError>
+    {
+        use futures::channel::{mpsc, oneshot};
+        use futures::future::{Either, select};
+        use futures::{SinkExt, StreamExt, TryStreamExt};
+        use http_body_util::{BodyExt, StreamBody};
+        use object_store::client::{HttpError, HttpErrorKind, HttpResponse, HttpResponseBody};
+        use wasm_bindgen_futures::spawn_local;
+
+        let (parts, body) = req.into_parts();
+        let url: reqwest::Url = parts
+            .uri
+            .to_string()
+            .parse()
+            .map_err(|e| HttpError::new(HttpErrorKind::Request, e))?;
+        let req_bytes = if body.is_empty() {
+            None
+        } else if let Some(b) = body.as_bytes() {
+            Some(b.clone())
+        } else {
+            Some(BodyExt::collect(body).await?.to_bytes())
+        };
+
+        let client = self.client.clone();
+        let timeout = self.timeout;
+        let (mut tx, rx) = mpsc::channel(1);
+        let (tx_parts, rx_parts) = oneshot::channel();
+
+        spawn_local(async move {
+            let mut deadline = WasmDeadline::new(timeout);
+            let mut req = reqwest::Request::new(parts.method, url);
+            *req.headers_mut() = parts.headers;
+            *req.timeout_mut() = timeout;
+            if let Some(bytes) = req_bytes {
+                *req.body_mut() = Some(bytes.into());
+            }
+
+            let res = {
+                let res_fut = client.execute(req);
+                futures::pin_mut!(res_fut);
+                match select(res_fut, &mut deadline.rx).await {
+                    Either::Left((res, _)) => res.map_err(wasm_http_error),
+                    Either::Right((Ok(()), _)) => {
+                        Err(HttpError::new(HttpErrorKind::Timeout, WasmTimedOut))
+                    }
+                    Either::Right((Err(_), res_fut)) => res_fut.await.map_err(wasm_http_error),
+                }
+            };
+
+            match res {
+                Err(err) => {
+                    let _ = tx_parts.send(Err(err));
+                    drop(tx);
+                }
+                Ok(res) => {
+                    let (mut resp_parts, _) = http::Response::new(()).into_parts();
+                    resp_parts.headers = res.headers().clone();
+                    resp_parts.status = res.status();
+                    if tx_parts.send(Ok(resp_parts)).is_err() {
+                        return;
+                    }
+                    let mut stream = Some(res.bytes_stream().map_err(wasm_http_error));
+                    while let Some(s) = stream.as_mut() {
+                        let chunk = {
+                            let next_fut = s.next();
+                            futures::pin_mut!(next_fut);
+                            match select(next_fut, &mut deadline.rx).await {
+                                Either::Left((item, _)) => item,
+                                Either::Right((Ok(()), _)) => {
+                                    Some(Err(HttpError::new(HttpErrorKind::Timeout, WasmTimedOut)))
+                                }
+                                Either::Right((Err(_), next_fut)) => next_fut.await,
+                            }
+                        };
+                        let Some(chunk) = chunk else {
+                            break;
+                        };
+                        let is_err = chunk.is_err();
+                        if is_err {
+                            // Drop `AbortGuard` before waking the consumer so the
+                            // underlying `fetch` / `ReadableStream` is aborted first.
+                            stream = None;
+                        }
+                        if tx.send(chunk).await.is_err() || is_err {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let parts = rx_parts
+            .await
+            .map_err(|e| HttpError::new(HttpErrorKind::Interrupted, e))??;
+        let safe_stream = rx.map(|chunk| Ok(http_body::Frame::data(chunk?)));
+        let body = HttpResponseBody::new(StreamBody::new(safe_stream));
+        Ok(HttpResponse::from_parts(parts, body))
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[derive(Debug, Default)]
+struct WasmHttpConnector;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 impl object_store::client::HttpConnector for WasmHttpConnector {
     fn connect(
         &self,
-        _options: &object_store::ClientOptions,
+        options: &object_store::ClientOptions,
     ) -> object_store::Result<object_store::client::HttpClient> {
-        Ok(object_store::client::HttpClient::new(self.client.clone()))
+        use object_store::ClientConfigKey;
+
+        let mut builder = reqwest::Client::builder();
+        // Browsers send their own User-Agent and preflight custom ones with
+        // OPTIONS, which the STAC host rejects with 403. Non-browser Wasm
+        // runtimes such as Cloudflare Workers send no User-Agent by default,
+        // which the STAC host also rejects with 403.
+        if let Some(ua) = options.get_config_value(&ClientConfigKey::UserAgent) {
+            builder = builder.user_agent(ua);
+        } else if !is_browser_runtime() {
+            builder = builder.user_agent(USER_AGENT);
+        }
+        if let Some(headers) = options.get_default_headers() {
+            builder = builder.default_headers(headers.clone());
+        }
+        let timeout = match options.get_config_value(&ClientConfigKey::Timeout) {
+            Some(raw) => {
+                let parsed =
+                    parse_client_timeout(&raw).map_err(|msg| object_store::Error::Generic {
+                        store: "HTTP client",
+                        source: msg.into(),
+                    })?;
+                Some(clamp_wasm_timeout(parsed))
+            }
+            None => None,
+        };
+        let client = builder.build().map_err(|e| object_store::Error::Generic {
+            store: "HTTP client",
+            source: Box::new(e),
+        })?;
+        Ok(object_store::client::HttpClient::new(WasmHttpService {
+            client,
+            timeout,
+        }))
     }
 }
 
@@ -353,10 +593,6 @@ fn is_browser_runtime() -> bool {
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn wasm_http_client() -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
-    // Browsers send their own User-Agent and preflight custom ones with
-    // OPTIONS, which the STAC host rejects with 403. Non-browser Wasm
-    // runtimes such as Cloudflare Workers send no User-Agent by default,
-    // which the STAC host also rejects with 403.
     if !is_browser_runtime() {
         builder = builder.user_agent(USER_AGENT);
     }
@@ -365,7 +601,6 @@ fn wasm_http_client() -> Result<reqwest::Client> {
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn default_data_store() -> Result<Arc<dyn ObjectStore>> {
-    let client = wasm_http_client()?;
     Ok(Arc::new(
         AmazonS3Builder::new()
             .with_bucket_name(DEFAULT_BUCKET)
@@ -377,7 +612,7 @@ fn default_data_store() -> Result<Arc<dyn ObjectStore>> {
                 max_retries: 0,
                 ..Default::default()
             })
-            .with_http_connector(WasmHttpConnector { client })
+            .with_http_connector(WasmHttpConnector)
             .build()?,
     ))
 }
@@ -389,4 +624,69 @@ fn default_stac_http(base_url: String, timeout: Duration) -> Result<StacSource> 
         base_url,
         timeout,
     })
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+fn parse_client_timeout(raw: &str) -> std::result::Result<Duration, String> {
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return Err("empty timeout duration".to_string());
+    }
+    let mut total = Duration::ZERO;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return Err(format!("invalid duration: {raw:?}"));
+        }
+        let val: f64 = rest[..num_end]
+            .parse()
+            .map_err(|_| format!("invalid duration: {raw:?}"))?;
+        rest = rest[num_end..].trim_start();
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        let nanos_per_unit: f64 = match unit {
+            "ns" | "nsec" | "nanos" => 1.0,
+            "us" | "µs" | "usec" => 1_000.0,
+            "ms" | "msec" | "millis" => 1_000_000.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000_000_000.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0 * 1_000_000_000.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600.0 * 1_000_000_000.0,
+            "d" | "day" | "days" => 86_400.0 * 1_000_000_000.0,
+            _ => return Err(format!("unknown duration unit {unit:?} in {raw:?}")),
+        };
+        let span = Duration::try_from_secs_f64((val * nanos_per_unit) / 1_000_000_000.0)
+            .map_err(|_| format!("duration overflow: {raw:?}"))?;
+        total = total
+            .checked_add(span)
+            .ok_or_else(|| format!("duration overflow: {raw:?}"))?;
+        rest = rest[unit_end..].trim_start();
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_humantime_formatted_timeouts() {
+        assert_eq!(
+            parse_client_timeout("30s").unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_client_timeout("1m 30s 500ms").unwrap(),
+            Duration::from_millis(90_500)
+        );
+        assert_eq!(
+            parse_client_timeout("250us").unwrap(),
+            Duration::from_micros(250)
+        );
+        assert!(parse_client_timeout("").is_err());
+        assert!(parse_client_timeout("30").is_err());
+    }
 }

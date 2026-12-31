@@ -172,23 +172,38 @@ impl Drop for GlobalFetchGuard {
 }
 
 #[wasm_bindgen_test]
-async fn browser_and_workers_user_agent_and_s3_503() {
+async fn fetch_transport_ranged_reads_user_agent_and_s3_503() {
     let fx = fixture().await;
-    let index_bytes = fx
-        .stac
-        .get(&Path::parse(format!("{RELEASE}/collections.parquet")).unwrap())
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    let catalog = catalog_json(RELEASE, &[]);
-    let index_js = js_sys::Uint8Array::from(index_bytes.as_ref());
+    let get_bytes = |store: Arc<object_store::memory::InMemory>, key: String| async move {
+        let b = store
+            .get(&Path::parse(key).unwrap())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        js_sys::Uint8Array::from(b.as_ref())
+    };
+    let catalog = catalog_json(RELEASE, &[("reg-0.parquet", "b1"), ("reg-1.parquet", "p1")]);
+    let index_js = get_bytes(fx.stac.clone(), format!("{RELEASE}/collections.parquet")).await;
 
-    // Install a mock `fetch` + runtime global switcher that restores all
-    // original descriptors on drop.
+    let files = js_sys::Object::new();
+    for key in [
+        common::BUILDING_A,
+        common::BUILDING_B,
+        common::PLACE_P,
+        "registry/reg-0.parquet",
+        "registry/reg-1.parquet",
+    ] {
+        let arr = get_bytes(fx.data.clone(), key.to_string()).await;
+        js_sys::Reflect::set(&files, &key.into(), &arr).unwrap();
+    }
+
+    // Install a mock `fetch` + runtime global switcher that serves HTTP 206
+    // byte-range slices from fixture Parquet files (or 503 when requested) and
+    // restores all original descriptors on drop.
     let setup = js_sys::Function::new_with_args(
-        "catalogJson, indexBytes",
+        "catalogJson, indexBytes, files",
         r#"
         const g = globalThis;
         const saved = ["fetch", "document", "WorkerGlobalScope", "navigator"].map((k) => [
@@ -196,6 +211,7 @@ async fn browser_and_workers_user_agent_and_s3_503() {
             Object.getOwnPropertyDescriptor(g, k),
         ]);
         const seen = [];
+        let s3Mode = "ok";
         const setGlobal = (k, val, present) => {
             if (!present) {
                 delete g[k];
@@ -212,19 +228,70 @@ async fn browser_and_workers_user_agent_and_s3_503() {
             Object.defineProperty(res, "url", { value: url });
             return res;
         };
+        const baseHeaders = (len, extra = {}) => ({
+            "content-length": String(len),
+            etag: '"test-etag"',
+            "last-modified": "Sun, 01 Feb 2026 00:00:00 GMT",
+            ...extra,
+        });
         g.fetch = async (input, init) => {
             const req = new Request(input, init);
-            seen.push([req.url, req.headers.get("user-agent")]);
+            const range = req.headers.get("range");
+            seen.push([req.url, req.headers.get("user-agent"), range]);
             if (req.url.endsWith("/catalog.json")) {
                 return withUrl(new Response(catalogJson, { status: 200 }), req.url);
             }
             if (req.url.endsWith("/collections.parquet")) {
                 return withUrl(new Response(indexBytes, { status: 200 }), req.url);
             }
-            return withUrl(new Response("slow down", { status: 503 }), req.url);
+            if (s3Mode === "503") {
+                return withUrl(new Response("slow down", { status: 503 }), req.url);
+            }
+            const key = decodeURIComponent(
+                new URL(req.url).pathname
+                    .replace(/^\/overturemaps-us-west-2\//, "")
+                    .replace(/^\//, ""),
+            );
+            const buf = files[key];
+            if (!buf) {
+                return withUrl(new Response("not found", { status: 404 }), req.url);
+            }
+            if (!range) {
+                return withUrl(
+                    new Response(buf, { status: 200, headers: baseHeaders(buf.byteLength) }),
+                    req.url,
+                );
+            }
+            let start = 0;
+            let end = buf.byteLength - 1;
+            let m;
+            if ((m = /^bytes=(\d+)-(\d+)$/.exec(range))) {
+                start = Number(m[1]);
+                end = Math.min(Number(m[2]), buf.byteLength - 1);
+            } else if ((m = /^bytes=-(\d+)$/.exec(range))) {
+                const suffix = Math.min(Number(m[1]), buf.byteLength);
+                start = buf.byteLength - suffix;
+                end = buf.byteLength - 1;
+            } else if ((m = /^bytes=(\d+)-$/.exec(range))) {
+                start = Number(m[1]);
+                end = buf.byteLength - 1;
+            } else {
+                return withUrl(new Response("bad range", { status: 416 }), req.url);
+            }
+            const slice = buf.subarray(start, end + 1);
+            return withUrl(
+                new Response(slice, {
+                    status: 206,
+                    headers: baseHeaders(slice.byteLength, {
+                        "content-range": `bytes ${start}-${end}/${buf.byteLength}`,
+                    }),
+                }),
+                req.url,
+            );
         };
-        const setRuntime = (mode) => {
+        const setRuntime = (mode, nextS3Mode = "ok") => {
             seen.length = 0;
+            s3Mode = nextS3Mode;
             if (mode === "browser") {
                 setGlobal("document", {}, true);
                 setGlobal("WorkerGlobalScope", undefined, false);
@@ -252,7 +319,7 @@ async fn browser_and_workers_user_agent_and_s3_503() {
         "#,
     );
     let harness = setup
-        .call2(&js_sys::global(), &catalog.into(), &index_js)
+        .call3(&js_sys::global(), &catalog.into(), &index_js, &files)
         .unwrap();
     let seen: js_sys::Array = js_sys::Reflect::get(&harness, &"seen".into())
         .unwrap()
@@ -265,64 +332,305 @@ async fn browser_and_workers_user_agent_and_s3_503() {
         .into();
     let _guard = GlobalFetchGuard { restore };
 
-    let recorded_uas = |seen: &js_sys::Array| -> Vec<Option<String>> {
+    let recorded = |seen: &js_sys::Array| -> Vec<(String, Option<String>, Option<String>)> {
         seen.iter()
             .map(|entry| {
-                let pair: js_sys::Array = entry.into();
-                pair.get(1).as_string()
+                let triple: js_sys::Array = entry.into();
+                (
+                    triple.get(0).as_string().unwrap(),
+                    triple.get(1).as_string(),
+                    triple.get(2).as_string(),
+                )
             })
             .collect()
     };
 
-    // 1. Browser main thread: no custom User-Agent on STAC or S3, and a 503
-    //    from S3 returns `Err(Error::ObjectStore)` instead of panicking in
-    //    `tokio::time::sleep`.
+    let box_a1 = BBox::new(0.5, 0.5, 2.5, 2.5).unwrap();
+
+    // 1. Browser main thread: ranged 206 Parquet streaming and `feature_by_id`
+    //    succeed through `Client::new()` with no custom User-Agent.
     set_runtime
-        .call1(&js_sys::global(), &"browser".into())
+        .call2(&js_sys::global(), &"browser".into(), &"ok".into())
         .unwrap();
     let browser_client = Client::new().unwrap();
-    assert_eq!(browser_client.latest_release().await.unwrap(), RELEASE);
-    let err = browser_client
+    let batches: Vec<RecordBatch> = browser_client
+        .query(OvertureType::Building)
+        .bbox(box_a1)
+        .columns(["id", "names.primary"])
+        .stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(batch_ids(&batches), vec!["a1"]);
+    let hit_a1 = browser_client
+        .feature_by_id("a1")
+        .await
+        .unwrap()
+        .expect("a1 exists");
+    assert_eq!(batch_ids(&[hit_a1]), vec!["a1"]);
+    let hit_p1 = browser_client
+        .feature_by_id("p1")
+        .await
+        .unwrap()
+        .expect("p1 exists");
+    assert_eq!(batch_ids(&[hit_p1]), vec!["p1"]);
+    let browser_reqs = recorded(&seen);
+    assert!(browser_reqs.iter().all(|(_, ua, _)| ua.is_none()));
+    let s3_reqs: Vec<_> = browser_reqs
+        .iter()
+        .filter(|(url, _, _)| url.contains("s3.us-west-2.amazonaws.com"))
+        .collect();
+    assert!(
+        !s3_reqs.is_empty(),
+        "expected S3 requests, got {browser_reqs:?}"
+    );
+    assert!(
+        s3_reqs
+            .iter()
+            .all(|(_, _, range)| range.as_deref().is_some_and(|r| r.starts_with("bytes="))),
+        "expected S3 byte-range requests, got {s3_reqs:?}"
+    );
+
+    // Browser S3 503 returns `Err(Error::ObjectStore)` cleanly without retrying
+    // via `tokio::time::sleep`.
+    set_runtime
+        .call2(&js_sys::global(), &"browser".into(), &"503".into())
+        .unwrap();
+    let err = Client::new()
+        .unwrap()
         .query(OvertureType::Building)
         .stream()
         .await
         .unwrap_err();
     assert!(matches!(err, Error::ObjectStore(_)), "unexpected {err:?}");
-    let uas = recorded_uas(&seen);
-    assert!(uas.len() >= 3);
-    assert!(
-        uas.iter().all(Option::is_none),
-        "expected no UA, got {uas:?}"
-    );
 
-    // 2. Browser Web Worker: also omits custom User-Agent to avoid CORS preflight.
+    // 2. Browser Web Worker: also omits custom User-Agent and streams ranged S3 reads.
     set_runtime
-        .call1(&js_sys::global(), &"web-worker".into())
+        .call2(&js_sys::global(), &"web-worker".into(), &"ok".into())
         .unwrap();
     let worker_client = Client::new().unwrap();
-    assert_eq!(worker_client.latest_release().await.unwrap(), RELEASE);
-    assert!(recorded_uas(&seen).iter().all(Option::is_none));
+    assert_eq!(
+        worker_client
+            .query(OvertureType::Building)
+            .bbox(box_a1)
+            .count()
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(recorded(&seen).iter().all(|(_, ua, _)| ua.is_none()));
 
-    // 3. Cloudflare Workers: sets explicit crate User-Agent on both STAC and S3.
+    // 3. Cloudflare Workers: sets explicit crate User-Agent on STAC and ranged S3 reads.
     set_runtime
-        .call1(&js_sys::global(), &"cf-worker".into())
+        .call2(&js_sys::global(), &"cf-worker".into(), &"ok".into())
         .unwrap();
     let cf_client = Client::new().unwrap();
-    assert_eq!(cf_client.latest_release().await.unwrap(), RELEASE);
-    let err = cf_client
+    let cf_batches: Vec<RecordBatch> = cf_client
+        .query(OvertureType::Building)
+        .bbox(box_a1)
+        .stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(batch_ids(&cf_batches), vec!["a1"]);
+    let expected_ua = format!("overturemaps-rs/{}", env!("CARGO_PKG_VERSION"));
+    let cf_reqs = recorded(&seen);
+    assert!(
+        cf_reqs
+            .iter()
+            .all(|(_, ua, _)| ua.as_deref() == Some(expected_ua.as_str())),
+        "expected {expected_ua:?}, got {cf_reqs:?}"
+    );
+
+    set_runtime
+        .call2(&js_sys::global(), &"cf-worker".into(), &"503".into())
+        .unwrap();
+    let err = Client::new()
+        .unwrap()
         .query(OvertureType::Building)
         .stream()
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::ObjectStore(_)));
-    let expected_ua = format!("overturemaps-rs/{}", env!("CARGO_PKG_VERSION"));
-    let cf_uas = recorded_uas(&seen);
-    assert!(cf_uas.len() >= 3);
+    assert!(matches!(err, Error::ObjectStore(_)), "unexpected {err:?}");
+}
+
+#[wasm_bindgen_test]
+async fn s3_timeout_aborts_hung_fetch_and_stalled_body() {
+    let fx = fixture().await;
+    let index_bytes = fx
+        .stac
+        .get(&Path::parse(format!("{RELEASE}/collections.parquet")).unwrap())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let catalog = catalog_json(RELEASE, &[("reg-0.parquet", "b1")]);
+    let index_js = js_sys::Uint8Array::from(index_bytes.as_ref());
+
+    // Intercept `fetch` and `setTimeout` so we verify `Client::new()` arms S3's
+    // default 30,000 ms timeout while fast-forwarding timers in the test to 20 ms.
+    let setup = js_sys::Function::new_with_args(
+        "catalogJson, indexBytes",
+        r#"
+        const g = globalThis;
+        const savedFetch = Object.getOwnPropertyDescriptor(g, "fetch");
+        const savedSetTimeout = Object.getOwnPropertyDescriptor(g, "setTimeout");
+        const origSetTimeout = g.setTimeout.bind(g);
+        const seenTimeouts = [];
+        let abortedCount = 0;
+        let s3Mode = "hang-headers";
+
+        const withUrl = (res, url) => {
+            Object.defineProperty(res, "url", { value: url });
+            return res;
+        };
+
+        g.setTimeout = (fn, ms, ...rest) => {
+            const delay = Number(ms) || 0;
+            seenTimeouts.push(delay);
+            return origSetTimeout(fn, Math.min(delay, 20), ...rest);
+        };
+
+        g.fetch = (input, init) => {
+            const req = input instanceof Request && !init ? input : new Request(input, init);
+            if (req.url.endsWith("/catalog.json")) {
+                return Promise.resolve(withUrl(new Response(catalogJson, { status: 200 }), req.url));
+            }
+            if (req.url.endsWith("/collections.parquet")) {
+                return Promise.resolve(withUrl(new Response(indexBytes, { status: 200 }), req.url));
+            }
+            if (req.signal) {
+                if (req.signal.aborted) {
+                    abortedCount += 1;
+                } else {
+                    req.signal.addEventListener("abort", () => {
+                        abortedCount += 1;
+                    });
+                }
+            }
+            if (s3Mode === "hang-headers") {
+                return new Promise(() => {});
+            }
+            const total = 100;
+            const range = req.headers.get("range") || "bytes=0-99";
+            let start = 0;
+            let end = total - 1;
+            let m;
+            if ((m = /^bytes=(\d+)-(\d+)$/.exec(range))) {
+                start = Number(m[1]);
+                end = Math.min(Number(m[2]), total - 1);
+            } else if ((m = /^bytes=-(\d+)$/.exec(range))) {
+                const suffix = Math.min(Number(m[1]), total);
+                start = total - suffix;
+                end = total - 1;
+            }
+            const stalledBody = new ReadableStream({
+                start() {},
+            });
+            return Promise.resolve(
+                withUrl(
+                    new Response(stalledBody, {
+                        status: 206,
+                        headers: {
+                            "content-length": String(end - start + 1),
+                            "content-range": `bytes ${start}-${end}/${total}`,
+                            etag: '"test-etag"',
+                            "last-modified": "Sun, 01 Feb 2026 00:00:00 GMT",
+                        },
+                    }),
+                    req.url,
+                ),
+            );
+        };
+
+        const setMode = (mode) => {
+            s3Mode = mode;
+            seenTimeouts.length = 0;
+            abortedCount = 0;
+        };
+        const stats = () => ({ seenTimeouts: [...seenTimeouts], abortedCount });
+        const restore = () => {
+            if (savedFetch) {
+                Object.defineProperty(g, "fetch", savedFetch);
+            } else {
+                delete g.fetch;
+            }
+            if (savedSetTimeout) {
+                Object.defineProperty(g, "setTimeout", savedSetTimeout);
+            } else {
+                delete g.setTimeout;
+            }
+        };
+        return { setMode, stats, restore };
+        "#,
+    );
+    let harness = setup
+        .call2(&js_sys::global(), &catalog.into(), &index_js)
+        .unwrap();
+    let set_mode: js_sys::Function = js_sys::Reflect::get(&harness, &"setMode".into())
+        .unwrap()
+        .into();
+    let stats: js_sys::Function = js_sys::Reflect::get(&harness, &"stats".into())
+        .unwrap()
+        .into();
+    let restore: js_sys::Function = js_sys::Reflect::get(&harness, &"restore".into())
+        .unwrap()
+        .into();
+    let _guard = GlobalFetchGuard { restore };
+
+    // 1. Hung S3 initial `fetch` (before headers).
+    set_mode
+        .call1(&js_sys::global(), &"hang-headers".into())
+        .unwrap();
+    let err = Client::new()
+        .unwrap()
+        .query(OvertureType::Building)
+        .stream()
+        .await
+        .unwrap_err();
+    let err_dbg = format!("{err:?}").to_lowercase();
     assert!(
-        cf_uas
-            .iter()
-            .all(|ua| ua.as_deref() == Some(expected_ua.as_str())),
-        "expected {expected_ua:?}, got {cf_uas:?}"
+        err_dbg.contains("timeout") || err_dbg.contains("timed out"),
+        "expected timeout error, got {err:?}"
+    );
+    let snap = stats.call0(&js_sys::global()).unwrap();
+    let delays: js_sys::Array = js_sys::Reflect::get(&snap, &"seenTimeouts".into())
+        .unwrap()
+        .into();
+    let delay_vals: Vec<f64> = delays.iter().filter_map(|v| v.as_f64()).collect();
+    assert!(
+        delay_vals.contains(&30_000.0),
+        "expected 30000ms S3 timeout in {delay_vals:?}"
+    );
+    let aborted = js_sys::Reflect::get(&snap, &"abortedCount".into())
+        .unwrap()
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(aborted >= 1.0, "expected S3 AbortSignal to fire");
+
+    // 2. Stalled S3 206 response body (`ReadableStream` never closes or yields).
+    set_mode
+        .call1(&js_sys::global(), &"hang-body".into())
+        .unwrap();
+    let err = Client::new().unwrap().gers_lookup("a1").await.unwrap_err();
+    let err_dbg = format!("{err:?}").to_lowercase();
+    assert!(
+        err_dbg.contains("timeout") || err_dbg.contains("timed out"),
+        "expected timeout error on stalled body, got {err:?}"
+    );
+    let snap = stats.call0(&js_sys::global()).unwrap();
+    let aborted = js_sys::Reflect::get(&snap, &"abortedCount".into())
+        .unwrap()
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(
+        aborted >= 1.0,
+        "expected S3 AbortSignal to fire on stalled body"
     );
 }
 
