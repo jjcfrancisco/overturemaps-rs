@@ -27,6 +27,10 @@
 //! anonymously and the catalog from <https://stac.overturemaps.org>. Use
 //! [`Client::builder`] to read from any other [`ObjectStore`](object_store::ObjectStore),
 //! such as a local mirror.
+//!
+//! The crate also compiles for `wasm32-unknown-unknown` (browsers, Web
+//! Workers, and Cloudflare `workers-rs`), using the runtime's `fetch` API for
+//! STAC requests and S3 byte-range reads.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -51,6 +55,6 @@ pub use gers::GersRecord;
 pub use query::{FeatureStream, Query};
 pub use types::{BBox, OvertureType};
 
-#[cfg(doctest)]
+#[cfg(all(doctest, not(target_arch = "wasm32")))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

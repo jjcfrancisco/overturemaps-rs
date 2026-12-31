@@ -1,13 +1,17 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::Instant;
 
 use bytes::Bytes;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use web_time::Instant;
 
 use crate::query::Query;
 use crate::stac::{self, Catalog, IndexEntry};
@@ -21,6 +25,7 @@ pub const DEFAULT_BUCKET: &str = "overturemaps-us-west-2";
 pub const DEFAULT_REGION: &str = "us-west-2";
 
 const DEFAULT_CONCURRENCY: usize = 4;
+const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "-rs/", env!("CARGO_PKG_VERSION"));
 /// How long a downloaded STAC catalog is reused before it's fetched again.
 pub const DEFAULT_CATALOG_TTL: Duration = Duration::from_secs(60 * 60);
 /// Connect and read timeout for STAC requests over HTTP.
@@ -142,6 +147,8 @@ enum StacSource {
     Http {
         client: reqwest::Client,
         base_url: String,
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        timeout: Duration,
     },
     /// A caller-supplied store, such as a mirror or a test fixture.
     Store(Arc<dyn ObjectStore>),
@@ -160,8 +167,16 @@ impl StacSource {
     /// Fetch a whole file, relative to the STAC root. `None` if it doesn't exist.
     async fn fetch(&self, key: &str) -> Result<Option<Bytes>> {
         match self {
-            Self::Http { client, base_url } => {
-                let resp = client.get(format!("{base_url}/{key}")).send().await?;
+            Self::Http {
+                client,
+                base_url,
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                timeout,
+            } => {
+                let req = client.get(format!("{base_url}/{key}"));
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                let req = req.timeout((*timeout).min(Duration::from_millis(i32::MAX as u64)));
+                let resp = req.send().await?;
                 if resp.status() == reqwest::StatusCode::NOT_FOUND {
                     return Ok(None);
                 }
@@ -231,7 +246,8 @@ impl ClientBuilder {
 
     /// Timeout for connecting to the STAC host and for each read of the
     /// response, so a stalled response fails instead of hanging. A slow but
-    /// steady download is not cut off. Defaults to [`DEFAULT_STAC_TIMEOUT`].
+    /// steady download is not cut off. On `wasm32`, applies to the whole
+    /// request. Defaults to [`DEFAULT_STAC_TIMEOUT`].
     pub fn stac_timeout(mut self, timeout: Duration) -> Self {
         self.stac_timeout = Some(timeout);
         self
@@ -253,32 +269,17 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client> {
         let data = match self.data {
             Some(s) => s,
-            None => Arc::new(
-                AmazonS3Builder::new()
-                    .with_bucket_name(DEFAULT_BUCKET)
-                    .with_region(DEFAULT_REGION)
-                    .with_skip_signature(true)
-                    .build()?,
-            ),
+            None => default_data_store()?,
         };
         let timeout = self.stac_timeout.unwrap_or(DEFAULT_STAC_TIMEOUT);
         let stac = match self.stac {
             Some(s) => StacSource::Store(s),
-            None => StacSource::Http {
-                // The STAC host rejects requests without a User-Agent.
-                client: reqwest::Client::builder()
-                    .user_agent(concat!(
-                        env!("CARGO_PKG_NAME"),
-                        "-rs/",
-                        env!("CARGO_PKG_VERSION")
-                    ))
-                    .connect_timeout(timeout)
-                    .read_timeout(timeout)
-                    .build()?,
-                base_url: self
+            None => {
+                let base_url = self
                     .stac_url
-                    .unwrap_or_else(|| DEFAULT_STAC_URL.to_string()),
-            },
+                    .unwrap_or_else(|| DEFAULT_STAC_URL.to_string());
+                default_stac_http(base_url, timeout)?
+            }
         };
         Ok(Client {
             inner: Arc::new(Inner {
@@ -291,4 +292,101 @@ impl ClientBuilder {
             }),
         })
     }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn default_data_store() -> Result<Arc<dyn ObjectStore>> {
+    Ok(Arc::new(
+        AmazonS3Builder::new()
+            .with_bucket_name(DEFAULT_BUCKET)
+            .with_region(DEFAULT_REGION)
+            .with_skip_signature(true)
+            .build()?,
+    ))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn default_stac_http(base_url: String, timeout: Duration) -> Result<StacSource> {
+    // The STAC host rejects requests without a User-Agent.
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(timeout)
+        .read_timeout(timeout)
+        .build()?;
+    Ok(StacSource::Http { client, base_url })
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[derive(Debug)]
+struct WasmHttpConnector {
+    client: reqwest::Client,
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl object_store::client::HttpConnector for WasmHttpConnector {
+    fn connect(
+        &self,
+        _options: &object_store::ClientOptions,
+    ) -> object_store::Result<object_store::client::HttpClient> {
+        Ok(object_store::client::HttpClient::new(self.client.clone()))
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn is_browser_runtime() -> bool {
+    let global = js_sys::global();
+    // Cloudflare Workers also exposes `WorkerGlobalScope`, so check its
+    // `navigator.userAgent` before treating a worker global as a browser.
+    let ua = js_sys::Reflect::get(&global, &"navigator".into())
+        .ok()
+        .filter(|v| !v.is_null() && !v.is_undefined())
+        .and_then(|nav| js_sys::Reflect::get(&nav, &"userAgent".into()).ok())
+        .and_then(|v| v.as_string());
+    if ua.as_deref() == Some("Cloudflare-Workers") {
+        return false;
+    }
+    let has_prop =
+        |name: &str| js_sys::Reflect::get(&global, &name.into()).is_ok_and(|v| !v.is_undefined());
+    has_prop("document") || has_prop("WorkerGlobalScope")
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn wasm_http_client() -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    // Browsers send their own User-Agent and preflight custom ones with
+    // OPTIONS, which the STAC host rejects with 403. Non-browser Wasm
+    // runtimes such as Cloudflare Workers send no User-Agent by default,
+    // which the STAC host also rejects with 403.
+    if !is_browser_runtime() {
+        builder = builder.user_agent(USER_AGENT);
+    }
+    Ok(builder.build()?)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn default_data_store() -> Result<Arc<dyn ObjectStore>> {
+    let client = wasm_http_client()?;
+    Ok(Arc::new(
+        AmazonS3Builder::new()
+            .with_bucket_name(DEFAULT_BUCKET)
+            .with_region(DEFAULT_REGION)
+            .with_skip_signature(true)
+            // object_store's retry loop calls `tokio::time::sleep`, which
+            // panics on wasm32 when no Tokio timer reactor is running.
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .with_http_connector(WasmHttpConnector { client })
+            .build()?,
+    ))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn default_stac_http(base_url: String, timeout: Duration) -> Result<StacSource> {
+    Ok(StacSource::Http {
+        client: wasm_http_client()?,
+        base_url,
+        timeout,
+    })
 }

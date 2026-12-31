@@ -6,7 +6,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is already required by arrow and object_store, and wasm32 needs its wasmbind feature" },
+]
 
 [licenses]
 version = 2

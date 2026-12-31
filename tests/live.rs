@@ -5,7 +5,11 @@ use futures::StreamExt;
 use overturemaps::arrow::array::AsArray;
 use overturemaps::{BBox, Client, OvertureType};
 
-#[tokio::test]
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(
+    all(target_arch = "wasm32", target_os = "unknown"),
+    wasm_bindgen_test::wasm_bindgen_test
+)]
 #[ignore = "needs network"]
 async fn live_catalog_query_and_gers() {
     let client = Client::new().unwrap();
