@@ -7,6 +7,7 @@ It can:
 - list releases and get the latest one
 - stream the features of one type inside a bounding box as Arrow `RecordBatch`es
 - count those features
+- inspect matching Parquet files and Arrow schemas without reading data
 - look up a feature by GERS ID in the registry
 
 Output is Arrow only. Geometry stays as WKB, and the `geometry` field is tagged as `geoarrow.wkb` with `OGC:CRS84` metadata.
@@ -98,6 +99,27 @@ async fn main() -> overturemaps::Result<()> {
     let bbox = BBox::new(-0.13, 51.50, -0.12, 51.51)?;
     let n = client.query(OvertureType::Place).bbox(bbox).count().await?;
     println!("{n} places");
+    Ok(())
+}
+```
+
+### Query files and schema
+
+To plug into DataFusion or a custom Parquet reader, inspect the matching files from the STAC index, the output Arrow schema, and the underlying `ObjectStore` without streaming feature rows:
+
+```rust,no_run
+use overturemaps::{BBox, Client, OvertureType};
+
+#[tokio::main]
+async fn main() -> overturemaps::Result<()> {
+    let client = Client::new()?;
+    let bbox = BBox::new(-0.13, 51.50, -0.12, 51.51)?;
+    let query = client.query(OvertureType::Building).bbox(bbox);
+
+    let files = query.clone().files().await?;
+    let schema = query.schema().await?;
+    let store = client.data_store();
+    println!("{} files, {} columns, store: {store}", files.len(), schema.fields().len());
     Ok(())
 }
 ```
