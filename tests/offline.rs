@@ -570,3 +570,112 @@ async fn files_schema_and_data_store_expose_stac_metadata_without_row_reads() {
         .unwrap();
     assert_eq!(fetched.len() as u64, pruned[0].size.unwrap());
 }
+
+#[tokio::test]
+async fn gers_lookup_many_batches_shards_skips_unused_row_groups_and_deduplicates() {
+    let (client, data, f) = recording_client().await;
+    let reg0 = "registry/reg-0.parquet";
+    let reg0_bytes = file_bytes(&f, reg0).await;
+
+    let empty = client.gers_lookup_many(Vec::<&str>::new()).await.unwrap();
+    assert!(empty.is_empty());
+    assert!(data.reads(reg0).is_empty());
+
+    // `a1` and `b1` are in reg-0 row groups 0 and 2 (skipping row group 1 `a2`).
+    // `p1` and `gone` are in reg-1; `c0` and `zz` do not exist.
+    let records = client
+        .gers_lookup_many(["A1", "b1", "a1", "P1", "gone", "c0", "zz"])
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records["a1"].overture_type(), Some(OvertureType::Building));
+    assert_eq!(records["b1"].overture_type(), Some(OvertureType::Building));
+    assert_eq!(records["p1"].overture_type(), Some(OvertureType::Place));
+    assert_eq!(records["gone"].path, None);
+    assert_eq!(records["gone"].overture_type(), None);
+
+    let reads = data.reads(reg0);
+    assert!(overlaps(&reads, &row_group_bytes(&reg0_bytes, 0)));
+    assert!(
+        !overlaps(&reads, &row_group_bytes(&reg0_bytes, 1)),
+        "{reads:?}"
+    );
+    assert!(overlaps(&reads, &row_group_bytes(&reg0_bytes, 2)));
+}
+
+#[tokio::test]
+async fn gers_lookup_many_refetches_catalog_when_registry_file_is_gone() {
+    let f = fixture().await;
+    assert!(f.client.gers_lookup("a1").await.unwrap().is_some());
+
+    let old = Path::parse("registry/reg-0.parquet").unwrap();
+    let bytes = f.data.get(&old).await.unwrap().bytes().await.unwrap();
+    put(&*f.data, "registry/reg-0-new.parquet", bytes).await;
+    f.data.delete(&old).await.unwrap();
+    let manifest = [("reg-0-new.parquet", "b1"), ("reg-1.parquet", "p1")];
+    put(
+        &*f.stac,
+        "catalog.json",
+        catalog_json(RELEASE, &manifest).into(),
+    )
+    .await;
+
+    let records = f.client.gers_lookup_many(["a1", "p1"]).await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records.contains_key("a1"));
+    assert!(records.contains_key("p1"));
+}
+
+#[tokio::test]
+async fn features_by_id_groups_by_type_and_prunes_row_groups() {
+    let (client, data, f) = recording_client().await;
+    let file_a = file_bytes(&f, BUILDING_A).await;
+
+    // Fetch `a1` (building a, rg 0), `b1` (building b), `p1` (place p),
+    // plus removed (`gone`) and unknown (`zz`).
+    let batches = client
+        .features_by_id(["A1", "b1", "a1", "p1", "gone", "zz"])
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 2);
+
+    let buildings = &batches[&OvertureType::Building];
+    assert_geoarrow(&buildings.schema());
+    assert!(buildings.schema().metadata().is_empty());
+    assert_eq!(ids(std::slice::from_ref(buildings)), ["a1", "b1"]);
+
+    let places = &batches[&OvertureType::Place];
+    assert_geoarrow(&places.schema());
+    assert!(places.schema().metadata().is_empty());
+    assert_eq!(ids(std::slice::from_ref(places)), ["p1"]);
+
+    // Row group 1 of building a (`a2`) must be skipped.
+    let reads = data.reads(BUILDING_A);
+    assert!(overlaps(&reads, &row_group_bytes(&file_a, 0)));
+    assert!(!overlaps(&reads, &row_group_bytes(&file_a, 1)), "{reads:?}");
+}
+
+#[tokio::test]
+async fn features_from_records_skips_removed_and_rejects_bad_path() {
+    let f = fixture().await;
+    let records = f
+        .client
+        .gers_lookup_many(["a1", "a2", "gone"])
+        .await
+        .unwrap();
+    let batches = f
+        .client
+        .features_from_records(records.values())
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        ids(std::slice::from_ref(&batches[&OvertureType::Building])),
+        ["a1", "a2"]
+    );
+
+    let mut bad = records["a1"].clone();
+    bad.path = Some("release/2026-02-01.0/bad/a.parquet".into());
+    let err = f.client.features_from_records([&bad]).await.unwrap_err();
+    assert!(matches!(err, Error::Stac(_)), "{err:?}");
+}

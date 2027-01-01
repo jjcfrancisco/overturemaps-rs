@@ -1,23 +1,24 @@
 //! GERS ID lookups against the Overture GERS registry.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, RecordBatch};
 use arrow::compute::{cast, concat_batches};
 use arrow::datatypes::{DataType, Int32Type};
-use futures::TryStreamExt;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::PageIndexPolicy;
 
 use crate::filter::{
-    bbox_leaves, id_row_filter, leaf_index, prune_by_bbox, prune_by_id, select_pages_by_id,
+    bbox_leaves, ids_row_filter, leaf_index, prune_by_ids, prune_by_targets, select_pages_by_ids,
     tag_geometry, with_schema,
 };
 use crate::reader::{ObjectStoreReader, parquet_err};
 use crate::stac::bbox_columns;
-use crate::{BBox, Client, Error, Result};
+use crate::{BBox, Client, Error, OvertureType, Result};
 
 /// A feature's entry in the GERS registry.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +41,22 @@ pub struct GersRecord {
     pub path: Option<String>,
 }
 
+impl GersRecord {
+    /// The Overture feature type encoded in [`Self::path`], if present and recognized.
+    pub fn overture_type(&self) -> Option<OvertureType> {
+        self.path
+            .as_deref()
+            .and_then(|p| overture_type_from_path(p).ok())
+    }
+}
+
+fn overture_type_from_path(path: &str) -> Result<OvertureType> {
+    path.split('/')
+        .find_map(|seg| seg.strip_prefix("type="))
+        .ok_or_else(|| Error::Stac(format!("registry path {path:?} has no `type=` segment")))?
+        .parse()
+}
+
 /// The first manifest file whose `max_id` is at or above `id`.
 pub(crate) fn find_manifest_file<'a>(
     manifest: &'a [(String, String)],
@@ -60,30 +77,93 @@ impl Client {
     /// lookup retried once.
     pub async fn gers_lookup(&self, id: &str) -> Result<Option<GersRecord>> {
         let id = id.to_lowercase();
-        match self.gers_lookup_once(&id).await {
+        let mut records = self.gers_lookup_many([&id]).await?;
+        Ok(records.remove(&id))
+    }
+
+    /// Look up multiple GERS IDs in the registry of the latest release.
+    ///
+    /// IDs are matched case-insensitively and deduplicated. Missing IDs are
+    /// omitted from the returned map. Features removed from the latest release
+    /// are still returned, with `path: None`.
+    ///
+    /// IDs that belong to the same registry shard are read in one pass using
+    /// row-group and page statistics, with up to
+    /// [`ClientBuilder::concurrency`](crate::ClientBuilder::concurrency) shards
+    /// read in parallel.
+    ///
+    /// If the cached catalog points at a registry file that no longer exists
+    /// (a new release replaced it), the catalog is fetched again and the
+    /// lookup retried once.
+    pub async fn gers_lookup_many<I, S>(&self, ids: I) -> Result<HashMap<String, GersRecord>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut unique: Vec<String> = ids
+            .into_iter()
+            .map(|id| id.as_ref().to_lowercase())
+            .collect();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        match self.gers_lookup_many_once(&unique).await {
             Err(Error::ObjectStore(object_store::Error::NotFound { .. })) => {
                 self.refresh().await;
-                self.gers_lookup_once(&id).await
+                self.gers_lookup_many_once(&unique).await
             }
             other => other,
         }
     }
 
-    async fn gers_lookup_once(&self, id: &str) -> Result<Option<GersRecord>> {
+    async fn gers_lookup_many_once(
+        &self,
+        sorted_ids: &[String],
+    ) -> Result<HashMap<String, GersRecord>> {
         let catalog = self.catalog().await?;
         let registry = catalog
             .registry
             .as_ref()
             .ok_or_else(|| Error::Stac("catalog.json has no `registry` field".into()))?;
-        let Some(file) = find_manifest_file(&registry.manifest, id) else {
-            return Ok(None);
-        };
-        let key = Path::parse(format!("{}/{file}", registry.prefix))
-            .map_err(object_store::Error::from)?;
-        let Some(batch) = read_by_id(self, key, id, None).await? else {
-            return Ok(None);
-        };
-        record_from_batch(&batch, &catalog.latest).map(Some)
+
+        let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for id in sorted_ids {
+            if let Some(file) = find_manifest_file(&registry.manifest, id) {
+                by_file
+                    .entry(format!("{}/{file}", registry.prefix))
+                    .or_default()
+                    .push(id.clone());
+            }
+        }
+        if by_file.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let latest = catalog.latest.clone();
+        let batches: Vec<Vec<GersRecord>> = stream::iter(by_file)
+            .map(|(path_str, ids)| {
+                let latest = latest.clone();
+                async move {
+                    let key = Path::parse(&path_str).map_err(object_store::Error::from)?;
+                    let Some(batch) = read_registry_by_ids(self, key, &ids).await? else {
+                        return Ok(Vec::new());
+                    };
+                    records_from_batch(&batch, &latest)
+                }
+            })
+            .buffer_unordered(self.inner.concurrency)
+            .try_collect()
+            .await?;
+
+        let mut out = HashMap::with_capacity(sorted_ids.len());
+        for records in batches {
+            for record in records {
+                out.insert(record.id.clone(), record);
+            }
+        }
+        Ok(out)
     }
 
     /// Read the feature with this GERS ID from the latest release.
@@ -99,25 +179,111 @@ impl Client {
             return Ok(None);
         };
         let key = Path::parse(path).map_err(object_store::Error::from)?;
-        let Some(batch) = read_by_id(self, key, &record.id, record.bbox).await? else {
+        let targets = [(record.id.as_str(), record.bbox)];
+        let ids = [record.id.clone()];
+        let Some(batch) = read_features_by_ids(self, key, &ids, &targets).await? else {
             return Ok(None);
         };
         let schema = tag_geometry(&batch.schema());
         with_schema(batch, &schema).map(Some)
     }
+
+    /// Read features for multiple GERS IDs from the latest release, grouped by
+    /// [`OvertureType`].
+    ///
+    /// IDs are matched case-insensitively and deduplicated. Unknown IDs and
+    /// features removed from the latest release are omitted. Each returned
+    /// [`RecordBatch`] has the same schema as [`crate::Query::stream`] for its
+    /// type (with `geometry` tagged as `geoarrow.wkb` with `OGC:CRS84` metadata)
+    /// and contains all matching features of that type.
+    pub async fn features_by_id<I, S>(&self, ids: I) -> Result<HashMap<OvertureType, RecordBatch>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let records = self.gers_lookup_many(ids).await?;
+        self.features_from_records(records.values()).await
+    }
+
+    /// Read the features for a set of [`GersRecord`]s, grouped by
+    /// [`OvertureType`].
+    ///
+    /// Records without a `path` (removed features) are skipped. Records that
+    /// live in the same Parquet data file are read together in one pass, with
+    /// up to [`ClientBuilder::concurrency`](crate::ClientBuilder::concurrency)
+    /// files read in parallel.
+    pub async fn features_from_records<'a, I>(
+        &self,
+        records: I,
+    ) -> Result<HashMap<OvertureType, RecordBatch>>
+    where
+        I: IntoIterator<Item = &'a GersRecord>,
+    {
+        type FileTargets = BTreeMap<String, Option<BBox>>;
+        let mut by_file: BTreeMap<(OvertureType, String), FileTargets> = BTreeMap::new();
+
+        for record in records {
+            let Some(path) = &record.path else {
+                continue;
+            };
+            let overture_type = overture_type_from_path(path)?;
+            by_file
+                .entry((overture_type, path.clone()))
+                .or_default()
+                .entry(record.id.to_lowercase())
+                .or_insert(record.bbox);
+        }
+        if by_file.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let per_file: Vec<(OvertureType, Option<RecordBatch>)> = stream::iter(by_file)
+            .map(|((overture_type, path_str), id_bboxes)| async move {
+                let key = Path::parse(&path_str).map_err(object_store::Error::from)?;
+                let sorted_ids: Vec<String> = id_bboxes.keys().cloned().collect();
+                let targets: Vec<(&str, Option<BBox>)> = id_bboxes
+                    .iter()
+                    .map(|(id, bbox)| (id.as_str(), *bbox))
+                    .collect();
+                let Some(batch) = read_features_by_ids(self, key, &sorted_ids, &targets).await?
+                else {
+                    return Ok::<_, Error>((overture_type, None));
+                };
+                let schema = tag_geometry(&batch.schema());
+                Ok((overture_type, Some(with_schema(batch, &schema)?)))
+            })
+            .buffer_unordered(self.inner.concurrency)
+            .try_collect()
+            .await?;
+
+        let mut by_type: HashMap<OvertureType, Vec<RecordBatch>> = HashMap::new();
+        for (overture_type, batch) in per_file {
+            if let Some(batch) = batch {
+                by_type.entry(overture_type).or_default().push(batch);
+            }
+        }
+
+        let mut out = HashMap::with_capacity(by_type.len());
+        for (overture_type, batches) in by_type {
+            if batches.len() == 1 {
+                out.insert(overture_type, batches.into_iter().next().unwrap());
+            } else {
+                let schema = batches[0].schema();
+                out.insert(overture_type, concat_batches(&schema, &batches)?);
+            }
+        }
+        Ok(out)
+    }
 }
 
-/// Read the rows with `id` from one parquet file, using `bbox` (if any) and
-/// `id` column statistics to skip row groups.
-async fn read_by_id(
+/// Read rows matching any ID in `sorted_ids` (sorted ascending) from one
+/// registry Parquet file, using `id` row-group and page statistics.
+async fn read_registry_by_ids(
     client: &Client,
     key: Path,
-    id: &str,
-    bbox: Option<BBox>,
+    sorted_ids: &[String],
 ) -> Result<Option<RecordBatch>> {
     let reader = ObjectStoreReader::new(Arc::clone(&client.inner.data), key);
-    // The page index lets the reader fetch only the pages that hold the
-    // matching row, rather than whole column chunks.
     let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
     let builder = ParquetRecordBatchStreamBuilder::new_with_options(reader, options)
         .await
@@ -125,13 +291,13 @@ async fn read_by_id(
     let parquet_schema = builder.parquet_schema();
     let id_leaf = leaf_index(parquet_schema, &["id"])
         .ok_or_else(|| Error::Stac("parquet file has no `id` column".into()))?;
-    let mut row_groups = prune_by_id(builder.metadata(), id_leaf, id);
-    if let (Some(b), Ok(leaves)) = (bbox, bbox_leaves(parquet_schema)) {
-        let by_bbox = prune_by_bbox(builder.metadata(), leaves, &b, false);
-        row_groups.retain(|rg| by_bbox.contains(rg));
+    let row_groups = prune_by_ids(builder.metadata(), id_leaf, sorted_ids);
+    if row_groups.is_empty() {
+        return Ok(None);
     }
-    let selection = select_pages_by_id(builder.metadata(), &row_groups, id_leaf, id);
-    let filter = id_row_filter(parquet_schema, id.to_string())?;
+    let selection = select_pages_by_ids(builder.metadata(), &row_groups, id_leaf, sorted_ids);
+    let id_set: HashSet<String> = sorted_ids.iter().cloned().collect();
+    let filter = ids_row_filter(parquet_schema, id_set)?;
     let schema = Arc::clone(builder.schema());
     let mut builder = builder.with_row_groups(row_groups);
     if let Some(selection) = selection {
@@ -147,40 +313,94 @@ async fn read_by_id(
     Ok((batch.num_rows() > 0).then_some(batch))
 }
 
-fn record_from_batch(batch: &RecordBatch, release: &str) -> Result<GersRecord> {
-    let string = |name: &str| -> Result<Option<String>> {
-        let Some(col) = batch.column_by_name(name) else {
-            return Ok(None);
-        };
-        let col = cast(col, &DataType::Utf8)?;
-        let col = col.as_string::<i32>();
-        Ok(col.is_valid(0).then(|| col.value(0).to_string()))
+/// Read rows matching `targets` from one data Parquet file, pruning row groups
+/// by each target's `(id, bbox)` statistics and selecting pages when available.
+async fn read_features_by_ids(
+    client: &Client,
+    key: Path,
+    sorted_ids: &[String],
+    targets: &[(&str, Option<BBox>)],
+) -> Result<Option<RecordBatch>> {
+    let reader = ObjectStoreReader::new(Arc::clone(&client.inner.data), key);
+    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+    let builder = ParquetRecordBatchStreamBuilder::new_with_options(reader, options)
+        .await
+        .map_err(parquet_err)?;
+    let parquet_schema = builder.parquet_schema();
+    let id_leaf = leaf_index(parquet_schema, &["id"])
+        .ok_or_else(|| Error::Stac("parquet file has no `id` column".into()))?;
+    let bbox_cols = bbox_leaves(parquet_schema).ok();
+    let row_groups = prune_by_targets(builder.metadata(), id_leaf, bbox_cols, targets);
+    if row_groups.is_empty() {
+        return Ok(None);
+    }
+    let selection = select_pages_by_ids(builder.metadata(), &row_groups, id_leaf, sorted_ids);
+    let id_set: HashSet<String> = sorted_ids.iter().cloned().collect();
+    let filter = ids_row_filter(parquet_schema, id_set)?;
+    let schema = Arc::clone(builder.schema());
+    let mut builder = builder.with_row_groups(row_groups);
+    if let Some(selection) = selection {
+        builder = builder.with_row_selection(selection);
+    }
+    let batches: Vec<RecordBatch> = builder
+        .with_row_filter(filter)
+        .build()?
+        .try_collect()
+        .await
+        .map_err(parquet_err)?;
+    let batch = concat_batches(&schema, &batches)?;
+    Ok((batch.num_rows() > 0).then_some(batch))
+}
+
+fn records_from_batch(batch: &RecordBatch, release: &str) -> Result<Vec<GersRecord>> {
+    let opt_utf8 = |name: &str| -> Result<Option<arrow::array::ArrayRef>> {
+        batch
+            .column_by_name(name)
+            .map(|c| cast(c, &DataType::Utf8))
+            .transpose()
+            .map_err(Into::into)
     };
-    let id = string("id")?.ok_or_else(|| Error::Stac("registry row has no id".into()))?;
+    let str_at = |col: &Option<arrow::array::ArrayRef>, row: usize| -> Option<String> {
+        let s = col.as_ref()?.as_string::<i32>();
+        s.is_valid(row).then(|| s.value(row).to_string())
+    };
+
+    let id_col = opt_utf8("id")?;
     let version = batch
         .column_by_name("version")
         .ok_or_else(|| Error::Stac("registry has no `version` column".into()))?;
     let version = cast(version, &DataType::Int32)?;
     let version = version.as_primitive::<Int32Type>();
-    if !version.is_valid(0) {
-        return Err(Error::Stac(format!("registry row {id} has no version")));
-    }
-    let bbox = batch
+    let first_seen = opt_utf8("first_seen")?;
+    let last_seen = opt_utf8("last_seen")?;
+    let last_changed = opt_utf8("last_changed")?;
+    let path_col = opt_utf8("path")?;
+    let bboxes = batch
         .column_by_name("bbox")
         .map(|c| bbox_columns(c.as_struct()))
-        .transpose()?
-        .and_then(|b| b.get(0));
-    let path = string("path")?.map(|p| format!("release/{release}/{}", p.trim_start_matches('/')));
-    Ok(GersRecord {
-        id,
-        version: version.value(0),
-        first_seen: string("first_seen")?,
-        last_seen: string("last_seen")?,
-        last_changed: string("last_changed")?,
-        bbox,
-        release: release.to_string(),
-        path,
-    })
+        .transpose()?;
+
+    let mut records = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        let id =
+            str_at(&id_col, row).ok_or_else(|| Error::Stac("registry row has no id".into()))?;
+        if !version.is_valid(row) {
+            return Err(Error::Stac(format!("registry row {id} has no version")));
+        }
+        let path = str_at(&path_col, row)
+            .map(|p| format!("release/{release}/{}", p.trim_start_matches('/')));
+        records.push(GersRecord {
+            id,
+            version: version.value(row),
+            first_seen: str_at(&first_seen, row),
+            last_seen: str_at(&last_seen, row),
+            last_changed: str_at(&last_changed, row),
+            bbox: bboxes.as_ref().and_then(|b| b.get(row)),
+            release: release.to_string(),
+            path,
+        });
+    }
+    Ok(records)
 }
 
 #[cfg(test)]

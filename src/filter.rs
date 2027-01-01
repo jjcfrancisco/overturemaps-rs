@@ -1,6 +1,7 @@
 //! Parquet row-group pruning, row filters and schema tagging shared by
 //! queries and GERS lookups.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection, RowSelector};
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::SchemaDescriptor;
@@ -230,6 +231,23 @@ pub(crate) fn id_mask(batch: &RecordBatch, id: &str) -> Result<BooleanArray, Arr
     Ok(drop_nulls(mask))
 }
 
+/// Rows whose `id` is in `ids`.
+pub(crate) fn ids_mask(
+    batch: &RecordBatch,
+    ids: &HashSet<String>,
+) -> Result<BooleanArray, ArrowError> {
+    let col = batch
+        .column_by_name("id")
+        .ok_or_else(|| ArrowError::SchemaError("no id column".into()))?;
+    let col = cast(col, &DataType::Utf8)?;
+    let col = col.as_string::<i32>();
+    let values: Vec<bool> = col
+        .iter()
+        .map(|opt| opt.is_some_and(|v| ids.contains(v)))
+        .collect();
+    Ok(BooleanArray::from(values))
+}
+
 pub(crate) fn bbox_row_filter(schema: &SchemaDescriptor, query: BBox) -> Result<RowFilter> {
     let mask = ProjectionMask::leaves(schema, bbox_leaves(schema)?);
     let pred = ArrowPredicateFn::new(mask, move |batch| bbox_mask(&batch, &query));
@@ -244,6 +262,18 @@ pub(crate) fn id_row_filter(schema: &SchemaDescriptor, id: String) -> Result<Row
     Ok(RowFilter::new(vec![Box::new(pred)]))
 }
 
+pub(crate) fn ids_row_filter(schema: &SchemaDescriptor, ids: HashSet<String>) -> Result<RowFilter> {
+    if ids.len() == 1 {
+        let id = ids.into_iter().next().unwrap();
+        return id_row_filter(schema, id);
+    }
+    let leaf = leaf_index(schema, &["id"])
+        .ok_or_else(|| Error::Stac("parquet file has no `id` column".into()))?;
+    let mask = ProjectionMask::leaves(schema, [leaf]);
+    let pred = ArrowPredicateFn::new(mask, move |batch| ids_mask(&batch, &ids));
+    Ok(RowFilter::new(vec![Box::new(pred)]))
+}
+
 fn f64_min_max(stats: Option<&Statistics>) -> (Option<f64>, Option<f64>) {
     match stats {
         Some(Statistics::Double(s)) => (s.min_opt().copied(), s.max_opt().copied()),
@@ -255,6 +285,33 @@ fn f64_min_max(stats: Option<&Statistics>) -> (Option<f64>, Option<f64>) {
     }
 }
 
+fn rg_matches_bbox(rg: &RowGroupMetaData, leaves: [usize; 4], query: &BBox, strict: bool) -> bool {
+    let [xmin, ymin, xmax, ymax] = leaves;
+    let before = |a: f64, b: f64| if strict { a >= b } else { a > b };
+    let stat = |leaf: usize| f64_min_max(rg.column(leaf).statistics());
+    let (min_xmin, _) = stat(xmin);
+    let (min_ymin, _) = stat(ymin);
+    let (_, max_xmax) = stat(xmax);
+    let (_, max_ymax) = stat(ymax);
+    let disjoint = min_xmin.is_some_and(|v| before(v, query.xmax))
+        || max_xmax.is_some_and(|v| before(query.xmin, v))
+        || min_ymin.is_some_and(|v| before(v, query.ymax))
+        || max_ymax.is_some_and(|v| before(query.ymin, v));
+    !disjoint
+}
+
+/// Whether any element of `sorted_ids` (sorted ascending) falls within `[min, max]`.
+fn any_sorted_id_in_range(sorted_ids: &[String], min: Option<&[u8]>, max: Option<&[u8]>) -> bool {
+    let start = match min {
+        Some(m) => sorted_ids.partition_point(|id| id.as_bytes() < m),
+        None => 0,
+    };
+    let Some(candidate) = sorted_ids.get(start) else {
+        return false;
+    };
+    max.is_none_or(|m| candidate.as_bytes() <= m)
+}
+
 /// Row groups that may hold rows whose bbox overlaps `query`, judged from
 /// column statistics. With `strict`, edge-touching boxes are excluded like
 /// [`BBox::intersects`]; otherwise they're kept.
@@ -264,56 +321,88 @@ pub(crate) fn prune_by_bbox(
     query: &BBox,
     strict: bool,
 ) -> Vec<usize> {
-    let [xmin, ymin, xmax, ymax] = leaves;
-    let before = |a: f64, b: f64| if strict { a >= b } else { a > b };
     metadata
         .row_groups()
         .iter()
         .enumerate()
-        .filter(|(_, rg)| {
-            let stat = |leaf: usize| f64_min_max(rg.column(leaf).statistics());
-            let (min_xmin, _) = stat(xmin);
-            let (min_ymin, _) = stat(ymin);
-            let (_, max_xmax) = stat(xmax);
-            let (_, max_ymax) = stat(ymax);
-            let disjoint = min_xmin.is_some_and(|v| before(v, query.xmax))
-                || max_xmax.is_some_and(|v| before(query.xmin, v))
-                || min_ymin.is_some_and(|v| before(v, query.ymax))
-                || max_ymax.is_some_and(|v| before(query.ymin, v));
-            !disjoint
-        })
+        .filter(|(_, rg)| rg_matches_bbox(rg, leaves, query, strict))
         .map(|(i, _)| i)
         .collect()
 }
 
-/// Row groups whose `id` statistics may contain `id`.
-pub(crate) fn prune_by_id(metadata: &ParquetMetaData, leaf: usize, id: &str) -> Vec<usize> {
-    let id = id.as_bytes();
+/// Row groups whose `id` statistics may contain at least one ID in `sorted_ids`
+/// (which must be sorted ascending).
+pub(crate) fn prune_by_ids(
+    metadata: &ParquetMetaData,
+    leaf: usize,
+    sorted_ids: &[String],
+) -> Vec<usize> {
     metadata
         .row_groups()
         .iter()
         .enumerate()
         .filter(|(_, rg)| match rg.column(leaf).statistics() {
-            Some(Statistics::ByteArray(s)) => {
-                s.min_opt().is_none_or(|min| min.data() <= id)
-                    && s.max_opt().is_none_or(|max| max.data() >= id)
-            }
-            _ => true,
+            Some(Statistics::ByteArray(s)) => any_sorted_id_in_range(
+                sorted_ids,
+                s.min_opt().map(|m| m.data()),
+                s.max_opt().map(|m| m.data()),
+            ),
+            _ => !sorted_ids.is_empty(),
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Row groups that may contain at least one `(id, bbox)` target (with
+/// `sorted_targets` sorted ascending by `id`), checking both `id` and
+/// (when available) non-strict `bbox` statistics per target.
+pub(crate) fn prune_by_targets(
+    metadata: &ParquetMetaData,
+    id_leaf: usize,
+    bbox_leaves: Option<[usize; 4]>,
+    sorted_targets: &[(&str, Option<BBox>)],
+) -> Vec<usize> {
+    metadata
+        .row_groups()
+        .iter()
+        .enumerate()
+        .filter(|(_, rg)| {
+            let candidates = match rg.column(id_leaf).statistics() {
+                Some(Statistics::ByteArray(s)) => {
+                    let lo = s.min_opt().map_or(0, |min| {
+                        sorted_targets.partition_point(|(id, _)| id.as_bytes() < min.data())
+                    });
+                    let hi = s.max_opt().map_or(sorted_targets.len(), |max| {
+                        sorted_targets.partition_point(|(id, _)| id.as_bytes() <= max.data())
+                    });
+                    if lo >= hi {
+                        return false;
+                    }
+                    &sorted_targets[lo..hi]
+                }
+                _ => sorted_targets,
+            };
+            candidates
+                .iter()
+                .any(|(_, bbox)| match (bbox, bbox_leaves) {
+                    (Some(b), Some(leaves)) => rg_matches_bbox(rg, leaves, b, false),
+                    _ => true,
+                })
         })
         .map(|(i, _)| i)
         .collect()
 }
 
 /// Rows in `row_groups` (in order) whose `id` page statistics may contain
-/// `id`, from the page index. `None` if the file has no page index for the
-/// `id` column, in which case every row of `row_groups` is read.
-pub(crate) fn select_pages_by_id(
+/// at least one ID in `sorted_ids` (sorted ascending), from the page index.
+/// `None` if the file has no page index for the `id` column, in which case
+/// every row of `row_groups` is read.
+pub(crate) fn select_pages_by_ids(
     metadata: &ParquetMetaData,
     row_groups: &[usize],
     leaf: usize,
-    id: &str,
+    sorted_ids: &[String],
 ) -> Option<RowSelection> {
-    let id = id.as_bytes();
     let mut selectors = Vec::new();
     for &rg in row_groups {
         let page_index = metadata.page_index_for_row_group(rg);
@@ -326,8 +415,7 @@ pub(crate) fn select_pages_by_id(
             let end = pages.get(i + 1).map_or(num_rows, |p| p.first_row_index);
             let rows = usize::try_from(end - page.first_row_index).ok()?;
             let keep = !index.is_null_page(i)
-                && index.min_value(i).is_none_or(|min| min <= id)
-                && index.max_value(i).is_none_or(|max| max >= id);
+                && any_sorted_id_in_range(sorted_ids, index.min_value(i), index.max_value(i));
             selectors.push(if keep {
                 RowSelector::select(rows)
             } else {
@@ -539,16 +627,24 @@ mod tests {
             .with_page_index_policy(PageIndexPolicy::Optional)
             .parse_and_finish(&bytes::Bytes::from(buf))
             .unwrap();
-        let selected = |rgs: &[usize], id: &str| {
-            let sel = select_pages_by_id(&metadata, rgs, 0, id).expect("page index");
+        let selected = |rgs: &[usize], target_ids: &[&str]| {
+            let sorted: Vec<String> = target_ids.iter().map(|s| (*s).to_string()).collect();
+            let sel = select_pages_by_ids(&metadata, rgs, 0, &sorted).expect("page index");
             sel.iter()
                 .map(|s| (s.skip, s.row_count))
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(selected(&[1], "j"), [(true, 2), (false, 2), (true, 2)]);
-        assert_eq!(selected(&[0, 1], "c"), [(true, 2), (false, 2), (true, 8)]);
-        assert_eq!(selected(&[0], "zz"), [(true, 6)]);
+        assert_eq!(selected(&[1], &["j"]), [(true, 2), (false, 2), (true, 2)]);
+        assert_eq!(
+            selected(&[0, 1], &["c"]),
+            [(true, 2), (false, 2), (true, 8)]
+        );
+        assert_eq!(
+            selected(&[0, 1], &["a", "j"]),
+            [(false, 2), (true, 6), (false, 2), (true, 2)]
+        );
+        assert_eq!(selected(&[0], &["zz"]), [(true, 6)]);
     }
 
     #[test]
