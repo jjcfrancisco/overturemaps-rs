@@ -300,17 +300,6 @@ fn rg_matches_bbox(rg: &RowGroupMetaData, leaves: [usize; 4], query: &BBox, stri
     !disjoint
 }
 
-fn rg_matches_id(rg: &RowGroupMetaData, leaf: usize, id: &str) -> bool {
-    let id = id.as_bytes();
-    match rg.column(leaf).statistics() {
-        Some(Statistics::ByteArray(s)) => {
-            s.min_opt().is_none_or(|min| min.data() <= id)
-                && s.max_opt().is_none_or(|max| max.data() >= id)
-        }
-        _ => true,
-    }
-}
-
 /// Whether any element of `sorted_ids` (sorted ascending) falls within `[min, max]`.
 fn any_sorted_id_in_range(sorted_ids: &[String], min: Option<&[u8]>, max: Option<&[u8]>) -> bool {
     let start = match min {
@@ -364,26 +353,41 @@ pub(crate) fn prune_by_ids(
         .collect()
 }
 
-/// Row groups that may contain at least one `(id, bbox)` target, checking both
-/// `id` and (when available) non-strict `bbox` statistics per target.
+/// Row groups that may contain at least one `(id, bbox)` target (with
+/// `sorted_targets` sorted ascending by `id`), checking both `id` and
+/// (when available) non-strict `bbox` statistics per target.
 pub(crate) fn prune_by_targets(
     metadata: &ParquetMetaData,
     id_leaf: usize,
     bbox_leaves: Option<[usize; 4]>,
-    targets: &[(&str, Option<BBox>)],
+    sorted_targets: &[(&str, Option<BBox>)],
 ) -> Vec<usize> {
     metadata
         .row_groups()
         .iter()
         .enumerate()
         .filter(|(_, rg)| {
-            targets.iter().any(|(id, bbox)| {
-                rg_matches_id(rg, id_leaf, id)
-                    && match (bbox, bbox_leaves) {
-                        (Some(b), Some(leaves)) => rg_matches_bbox(rg, leaves, b, false),
-                        _ => true,
+            let candidates = match rg.column(id_leaf).statistics() {
+                Some(Statistics::ByteArray(s)) => {
+                    let lo = s.min_opt().map_or(0, |min| {
+                        sorted_targets.partition_point(|(id, _)| id.as_bytes() < min.data())
+                    });
+                    let hi = s.max_opt().map_or(sorted_targets.len(), |max| {
+                        sorted_targets.partition_point(|(id, _)| id.as_bytes() <= max.data())
+                    });
+                    if lo >= hi {
+                        return false;
                     }
-            })
+                    &sorted_targets[lo..hi]
+                }
+                _ => sorted_targets,
+            };
+            candidates
+                .iter()
+                .any(|(_, bbox)| match (bbox, bbox_leaves) {
+                    (Some(b), Some(leaves)) => rg_matches_bbox(rg, leaves, b, false),
+                    _ => true,
+                })
         })
         .map(|(i, _)| i)
         .collect()
