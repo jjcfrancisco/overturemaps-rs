@@ -26,7 +26,7 @@ const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
 const EXTENSION_METADATA_KEY: &str = "ARROW:extension:metadata";
 
 /// Tag the `geometry` field as `geoarrow.wkb` with `OGC:CRS84` metadata,
-/// keeping its other field metadata (and any non-empty GeoArrow metadata
+/// keeping its other field metadata (and any explicit CRS or extra keys
 /// already on a `geoarrow.wkb` field). Schema-level metadata (such as
 /// GeoParquet `geo`) describes one file only, so it is dropped.
 pub(crate) fn tag_geometry(schema: &Schema) -> SchemaRef {
@@ -36,17 +36,19 @@ pub(crate) fn tag_geometry(schema: &Schema) -> SchemaRef {
         .map(|f| {
             if f.name() == "geometry" {
                 let mut field = Field::clone(f);
-                let keep_meta = field.metadata().get(EXTENSION_NAME_KEY).map(String::as_str)
-                    == Some(GEOARROW_WKB)
-                    && field
+                let existing = (field.metadata().get(EXTENSION_NAME_KEY).map(String::as_str)
+                    == Some(GEOARROW_WKB))
+                .then(|| {
+                    field
                         .metadata()
                         .get(EXTENSION_METADATA_KEY)
-                        .is_some_and(|m| !m.is_empty() && m != "{}");
+                        .map(String::as_str)
+                })
+                .flatten();
+                let ext_meta = geoarrow_metadata(existing);
                 let meta = field.metadata_mut();
                 meta.insert(EXTENSION_NAME_KEY, GEOARROW_WKB);
-                if !keep_meta {
-                    meta.insert(EXTENSION_METADATA_KEY, GEOARROW_CRS84_METADATA);
-                }
+                meta.insert(EXTENSION_METADATA_KEY, ext_meta);
                 Arc::new(field)
             } else {
                 Arc::clone(f)
@@ -54,6 +56,25 @@ pub(crate) fn tag_geometry(schema: &Schema) -> SchemaRef {
         })
         .collect::<Vec<_>>();
     Arc::new(Schema::new(fields))
+}
+
+fn geoarrow_metadata(existing: Option<&str>) -> String {
+    let Some(raw) = existing else {
+        return GEOARROW_CRS84_METADATA.to_string();
+    };
+    let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str::<serde_json::Value>(raw)
+    else {
+        return GEOARROW_CRS84_METADATA.to_string();
+    };
+    if obj.get("crs").is_some_and(|v| !v.is_null()) {
+        return raw.to_string();
+    }
+    if obj.is_empty() {
+        return GEOARROW_CRS84_METADATA.to_string();
+    }
+    obj.insert("crs".to_string(), serde_json::json!("OGC:CRS84"));
+    obj.insert("crs_type".to_string(), serde_json::json!("authority_code"));
+    serde_json::Value::Object(obj).to_string()
 }
 
 /// Build a [`ProjectionMask`] for the requested column paths (top-level or
@@ -362,19 +383,47 @@ mod tests {
             Some("2")
         );
 
-        let empty_meta = Schema::new(vec![
+        for raw in ["{}", "{ }"] {
+            let empty_meta = Schema::new(vec![
+                Field::new("geometry", DataType::Binary, true).with_metadata(HashMap::from([
+                    (EXTENSION_NAME_KEY.to_string(), GEOARROW_WKB.to_string()),
+                    (EXTENSION_METADATA_KEY.to_string(), raw.to_string()),
+                ])),
+            ]);
+            assert_eq!(
+                tag_geometry(&empty_meta)
+                    .field(0)
+                    .metadata()
+                    .get(EXTENSION_METADATA_KEY)
+                    .map(String::as_str),
+                Some(GEOARROW_CRS84_METADATA)
+            );
+        }
+
+        let edges_only = Schema::new(vec![
             Field::new("geometry", DataType::Binary, true).with_metadata(HashMap::from([
                 (EXTENSION_NAME_KEY.to_string(), GEOARROW_WKB.to_string()),
-                (EXTENSION_METADATA_KEY.to_string(), "{}".to_string()),
+                (
+                    EXTENSION_METADATA_KEY.to_string(),
+                    r#"{"edges":"planar"}"#.to_string(),
+                ),
             ])),
         ]);
-        assert_eq!(
-            tag_geometry(&empty_meta)
+        let merged: serde_json::Value = serde_json::from_str(
+            tag_geometry(&edges_only)
                 .field(0)
                 .metadata()
                 .get(EXTENSION_METADATA_KEY)
-                .map(String::as_str),
-            Some(GEOARROW_CRS84_METADATA)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "edges": "planar",
+                "crs": "OGC:CRS84",
+                "crs_type": "authority_code",
+            })
         );
 
         let custom_crs =

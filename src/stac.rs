@@ -238,17 +238,12 @@ impl<'a> AwsAssetColumns<'a> {
         let s3_valid =
             self.alt.is_some_and(|a| a.is_valid(row)) && self.s3.is_some_and(|s| s.is_valid(row));
 
-        let href = if s3_valid {
-            str_at(&self.s3_href).or_else(|| str_at(&self.aws_href))
-        } else {
-            str_at(&self.aws_href)
-        }?;
-        let size = if s3_valid {
-            u64_at(&self.s3_size, row).or_else(|| u64_at(&self.aws_size, row))
-        } else {
-            u64_at(&self.aws_size, row)
-        };
-        Some((href, size))
+        if let Some(href) = s3_valid.then(|| str_at(&self.s3_href)).flatten() {
+            let size = u64_at(&self.s3_size, row).or_else(|| u64_at(&self.aws_size, row));
+            return Some((href, size));
+        }
+        let href = str_at(&self.aws_href)?;
+        Some((href, u64_at(&self.aws_size, row)))
     }
 }
 
@@ -426,5 +421,64 @@ mod tests {
             entries.iter().map(|e| e.size).collect::<Vec<_>>(),
             [Some(1234), None, None]
         );
+
+        // When `alternate.s3` is valid with a null `href`, fall back to `aws.href`
+        // and `aws."file:size"` without mixing in `alternate.s3."file:size"`.
+        let s3_alt = StructArray::from(vec![
+            (
+                Arc::new(Field::new("href", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some("s3://b/release/r/alt.parquet"),
+                ])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("file:size", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![Some(200), Some(300)])) as ArrayRef,
+            ),
+        ]);
+        let alternate = StructArray::from(vec![(
+            Arc::new(Field::new("s3", s3_alt.data_type().clone(), true)),
+            Arc::new(s3_alt) as ArrayRef,
+        )]);
+        let aws_alt = StructArray::from(vec![
+            (
+                Arc::new(Field::new("href", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![
+                    "https://b.s3.us-west-2.amazonaws.com/release/r/primary.parquet",
+                    "https://b.s3.us-west-2.amazonaws.com/release/r/other.parquet",
+                ])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("file:size", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![Some(100), Some(400)])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("alternate", alternate.data_type().clone(), true)),
+                Arc::new(alternate) as ArrayRef,
+            ),
+        ]);
+        let assets_alt = StructArray::from(vec![(
+            Arc::new(Field::new("aws", aws_alt.data_type().clone(), true)),
+            Arc::new(aws_alt) as ArrayRef,
+        )]);
+        let alt_batch = RecordBatch::try_from_iter([
+            (
+                "type",
+                Arc::new(StringArray::from(vec!["Feature", "Feature"])) as ArrayRef,
+            ),
+            (
+                "collection",
+                Arc::new(StringArray::from(vec!["place", "place"])) as ArrayRef,
+            ),
+            ("assets", Arc::new(assets_alt) as ArrayRef),
+        ])
+        .unwrap();
+        let entries = parse_index(to_parquet(&alt_batch)).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key.as_ref(), "release/r/primary.parquet");
+        assert_eq!(entries[0].size, Some(100));
+        assert_eq!(entries[1].key.as_ref(), "release/r/alt.parquet");
+        assert_eq!(entries[1].size, Some(300));
     }
 }
