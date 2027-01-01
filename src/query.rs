@@ -18,6 +18,21 @@ use crate::reader::{ObjectStoreReader, parquet_err};
 use crate::stac::IndexEntry;
 use crate::{BBox, Client, Error, OvertureType, Result};
 
+/// Metadata for one Parquet data file in a release's STAC index, returned by
+/// [`Query::files`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DataFile {
+    /// Object key of the file, relative to the [`Client::data_store`] root.
+    pub path: Path,
+    /// Size of the file in bytes, when recorded in the STAC index.
+    pub size: Option<u64>,
+    /// Number of rows in the file, when recorded in the STAC index.
+    pub num_rows: Option<u64>,
+    /// Bounding box of the features in the file, when recorded in the STAC index.
+    pub bbox: Option<BBox>,
+}
+
 /// A query for one Overture type, built with [`Client::query`].
 ///
 /// ```no_run
@@ -96,7 +111,7 @@ impl Query {
     }
 
     /// Resolve the files to read: `(all files of the type, files overlapping the bbox)`.
-    async fn files(&self) -> Result<(Vec<IndexEntry>, Vec<IndexEntry>)> {
+    async fn resolve_files(&self) -> Result<(Vec<IndexEntry>, Vec<IndexEntry>)> {
         if self.columns.as_ref().is_some_and(|c| c.is_empty()) {
             return Err(Error::EmptyColumns);
         }
@@ -127,34 +142,66 @@ impl Query {
         Ok((of_type, matching))
     }
 
+    async fn read_schema(&self, schema_file: Path) -> Result<SchemaRef> {
+        let reader = ObjectStoreReader::new(Arc::clone(&self.client.inner.data), schema_file);
+        let builder = ParquetRecordBatchStreamBuilder::new(reader)
+            .await
+            .map_err(parquet_err)?;
+        match &self.columns {
+            Some(cols) => {
+                let mask = projection_mask(
+                    builder.schema(),
+                    builder.parquet_schema(),
+                    self.overture_type,
+                    cols,
+                )?;
+                Ok(projected_schema(builder.schema(), &mask))
+            }
+            None => Ok(tag_geometry(builder.schema())),
+        }
+    }
+
+    /// List the Parquet data files in the STAC index that match this query,
+    /// without reading any data file.
+    ///
+    /// When [`Self::bbox`] is set, only files whose bounding box overlaps it
+    /// are returned, which may be empty.
+    pub async fn files(self) -> Result<Vec<DataFile>> {
+        let (_, matching) = self.resolve_files().await?;
+        Ok(matching
+            .into_iter()
+            .map(|e| DataFile {
+                path: e.key,
+                size: e.size,
+                num_rows: e.num_rows,
+                bbox: e.bbox,
+            })
+            .collect())
+    }
+
+    /// Read the output Arrow schema for this query from one Parquet file
+    /// footer, without reading feature rows.
+    ///
+    /// Respects [`Self::columns`] and tags `geometry` (when included) as
+    /// `geoarrow.wkb` with `OGC:CRS84` metadata.
+    pub async fn schema(self) -> Result<SchemaRef> {
+        let (of_type, matching) = self.resolve_files().await?;
+        let schema_file = matching.first().unwrap_or(&of_type[0]).key.clone();
+        self.read_schema(schema_file).await
+    }
+
     /// Stream the matching features as Arrow record batches.
     ///
     /// When included, the `geometry` column stays as WKB and is tagged
-    /// `geoarrow.wkb`. Files are read in parallel, so batches come back in no
-    /// fixed order. Empty batches are skipped. If no file overlaps the bbox,
-    /// the stream is empty but still has the query's schema.
+    /// `geoarrow.wkb` with `OGC:CRS84` metadata. Files are read in parallel,
+    /// so batches come back in no fixed order. Empty batches are skipped. If
+    /// no file overlaps the bbox, the stream is empty but still has the
+    /// query's schema.
     pub async fn stream(self) -> Result<FeatureStream> {
-        let (of_type, matching) = self.files().await?;
-        let store = Arc::clone(&self.client.inner.data);
+        let (of_type, matching) = self.resolve_files().await?;
         let schema_file = matching.first().unwrap_or(&of_type[0]).key.clone();
-        let schema = {
-            let reader = ObjectStoreReader::new(Arc::clone(&store), schema_file);
-            let builder = ParquetRecordBatchStreamBuilder::new(reader)
-                .await
-                .map_err(parquet_err)?;
-            match &self.columns {
-                Some(cols) => {
-                    let mask = projection_mask(
-                        builder.schema(),
-                        builder.parquet_schema(),
-                        self.overture_type,
-                        cols,
-                    )?;
-                    projected_schema(builder.schema(), &mask)
-                }
-                None => tag_geometry(builder.schema()),
-            }
-        };
+        let schema = self.read_schema(schema_file).await?;
+        let store = Arc::clone(&self.client.inner.data);
 
         let bbox = self.bbox;
         let columns = self.columns;
@@ -186,7 +233,7 @@ impl Query {
     /// Without a bbox this sums the row counts in the STAC index. With a bbox
     /// it reads only the `bbox` column of the overlapping files.
     pub async fn count(self) -> Result<u64> {
-        let (_, matching) = self.files().await?;
+        let (_, matching) = self.resolve_files().await?;
         let store = Arc::clone(&self.client.inner.data);
         let concurrency = self.client.inner.concurrency;
         let bbox = self.bbox;
@@ -267,7 +314,7 @@ pub struct FeatureStream {
 
 impl FeatureStream {
     /// Schema of every batch in the stream, with `geometry` (when included)
-    /// tagged `geoarrow.wkb`.
+    /// tagged `geoarrow.wkb` with `OGC:CRS84` metadata.
     pub fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }

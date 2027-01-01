@@ -91,6 +91,11 @@ impl Client {
         Query::new(self.clone(), overture_type)
     }
 
+    /// The object store that holds release data and the GERS registry.
+    pub fn data_store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.inner.data)
+    }
+
     /// Drop the cached STAC catalog, so the next call fetches it again.
     pub async fn refresh(&self) {
         *self.inner.catalog.lock().await = None;

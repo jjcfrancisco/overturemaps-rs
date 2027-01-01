@@ -66,6 +66,31 @@ async fn catalog_ttl_query_zstd_and_gers_work_on_wasm() {
     assert_eq!(uncached.latest_release().await.unwrap(), RELEASE);
 
     let box_a1 = BBox::new(0.5, 0.5, 2.5, 2.5).unwrap();
+    let files = fx
+        .client
+        .query(OvertureType::Building)
+        .bbox(box_a1)
+        .files()
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].size.is_some());
+    let schema = fx
+        .client
+        .query(OvertureType::Building)
+        .schema()
+        .await
+        .unwrap();
+    assert_eq!(
+        schema
+            .field_with_name("geometry")
+            .unwrap()
+            .metadata()
+            .get("ARROW:extension:metadata")
+            .map(String::as_str),
+        Some(r#"{"crs":"OGC:CRS84","crs_type":"authority_code"}"#)
+    );
+    assert!(fx.client.data_store().get(&files[0].path).await.is_ok());
     assert_eq!(
         fx.client
             .query(OvertureType::Building)

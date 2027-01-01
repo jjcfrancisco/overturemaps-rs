@@ -52,6 +52,10 @@ pub async fn fixture() -> Fixture {
     let data = Arc::new(InMemory::new());
     let stac = Arc::new(InMemory::new());
 
+    let building_a = features(&[("a1", [1.0, 1.0, 2.0, 2.0]), ("a2", [8.0, 8.0, 9.0, 9.0])]);
+    let building_b = features(&[("b1", [21.0, 21.0, 22.0, 22.0])]);
+    let place_p = features(&[("p1", [5.0, 5.0, 5.0, 5.0])]);
+
     put(
         &*stac,
         "catalog.json",
@@ -61,23 +65,17 @@ pub async fn fixture() -> Fixture {
     put(
         &*stac,
         &format!("{RELEASE}/collections.parquet"),
-        index_parquet(),
+        index_parquet([
+            building_a.len() as i64,
+            building_b.len() as i64,
+            place_p.len() as i64,
+        ]),
     )
     .await;
 
-    put(
-        &*data,
-        BUILDING_A,
-        features(&[("a1", [1.0, 1.0, 2.0, 2.0]), ("a2", [8.0, 8.0, 9.0, 9.0])]),
-    )
-    .await;
-    put(
-        &*data,
-        BUILDING_B,
-        features(&[("b1", [21.0, 21.0, 22.0, 22.0])]),
-    )
-    .await;
-    put(&*data, PLACE_P, features(&[("p1", [5.0, 5.0, 5.0, 5.0])])).await;
+    put(&*data, BUILDING_A, building_a).await;
+    put(&*data, BUILDING_B, building_b).await;
+    put(&*data, PLACE_P, place_p).await;
 
     // reg-0 has no page index, so only row-group statistics can skip rows.
     // That keeps the row-group pruning test honest.
@@ -281,37 +279,62 @@ fn registry(stats: EnabledStatistics, rows: &[RegistryRow]) -> Bytes {
     write_with(&batch, 1, stats)
 }
 
-fn index_parquet() -> Bytes {
-    // (type, collection, key, file bbox, num_rows)
-    let rows: [(&str, &str, &str, [f64; 4], i64); 4] = [
-        ("Feature", "building", BUILDING_A, [0.0, 0.0, 10.0, 10.0], 2),
-        (
-            "Feature",
-            "building",
-            BUILDING_B,
-            [20.0, 20.0, 30.0, 30.0],
-            1,
-        ),
-        ("Feature", "place", PLACE_P, [0.0, 0.0, 10.0, 10.0], 1),
+fn index_parquet(sizes: [i64; 3]) -> Bytes {
+    struct IndexRow {
+        kind: &'static str,
+        collection: &'static str,
+        key: &'static str,
+        bbox: [f64; 4],
+        num_rows: i64,
+        file_size: i64,
+    }
+
+    let rows = [
+        IndexRow {
+            kind: "Feature",
+            collection: "building",
+            key: BUILDING_A,
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            num_rows: 2,
+            file_size: sizes[0],
+        },
+        IndexRow {
+            kind: "Feature",
+            collection: "building",
+            key: BUILDING_B,
+            bbox: [20.0, 20.0, 30.0, 30.0],
+            num_rows: 1,
+            file_size: sizes[1],
+        },
+        IndexRow {
+            kind: "Feature",
+            collection: "place",
+            key: PLACE_P,
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            num_rows: 1,
+            file_size: sizes[2],
+        },
         // Not a data file, must be ignored.
-        (
-            "Collection",
-            "building",
-            "release/2026-02-01.0/missing.parquet",
-            [0.0, 0.0, 10.0, 10.0],
-            99,
-        ),
+        IndexRow {
+            kind: "Collection",
+            collection: "building",
+            key: "release/2026-02-01.0/missing.parquet",
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            num_rows: 99,
+            file_size: 999,
+        },
     ];
     let s3_hrefs = StringArray::from_iter_values(
         rows.iter()
-            .map(|r| format!("s3://overturemaps-us-west-2/{}", r.2)),
+            .map(|r| format!("s3://overturemaps-us-west-2/{}", r.key)),
     );
     let https_hrefs = StringArray::from_iter_values(rows.iter().map(|r| {
         format!(
             "https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com/{}",
-            r.2
+            r.key
         )
     }));
+    let file_sizes = Int64Array::from_iter_values(rows.iter().map(|r| r.file_size));
     let s3 = StructArray::from(vec![(
         Arc::new(Field::new("href", DataType::Utf8, true)),
         Arc::new(s3_hrefs) as ArrayRef,
@@ -326,6 +349,10 @@ fn index_parquet() -> Bytes {
             Arc::new(https_hrefs) as ArrayRef,
         ),
         (
+            Arc::new(Field::new("file:size", DataType::Int64, true)),
+            Arc::new(file_sizes) as ArrayRef,
+        ),
+        (
             Arc::new(Field::new("alternate", alternate.data_type().clone(), true)),
             Arc::new(alternate) as ArrayRef,
         ),
@@ -337,21 +364,25 @@ fn index_parquet() -> Bytes {
     let batch = RecordBatch::try_from_iter([
         (
             "type",
-            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef,
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.kind))) as ArrayRef,
         ),
         (
             "collection",
-            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))) as ArrayRef,
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| r.collection),
+            )) as ArrayRef,
         ),
         (
             "bbox",
             Arc::new(bbox_array(
-                &rows.iter().map(|r| Some(r.3)).collect::<Vec<_>>(),
+                &rows.iter().map(|r| Some(r.bbox)).collect::<Vec<_>>(),
             )) as ArrayRef,
         ),
         (
             "num_rows",
-            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.4))) as ArrayRef,
+            Arc::new(Int64Array::from_iter_values(
+                rows.iter().map(|r| r.num_rows),
+            )) as ArrayRef,
         ),
         ("assets", Arc::new(assets) as ArrayRef),
     ])
