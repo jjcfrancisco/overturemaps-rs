@@ -123,6 +123,8 @@ async fn main() -> overturemaps::Result<()> {
 
 Both return `Ok(None)` when the ID isn't in the registry. `feature_by_id` also returns `None` when the feature was removed from the latest release.
 
+For multiple IDs, use `client.gers_lookup_many(ids)` and `client.features_by_id(ids)` (or `client.features_from_records(records.values())`) to coalesce reads per registry shard and data file.
+
 ### Custom storage
 
 By default data is read anonymously from the public `overturemaps-us-west-2` S3 bucket, and the STAC catalog from <https://stac.overturemaps.org>. You can pass any `object_store` store instead, for example a local mirror:
