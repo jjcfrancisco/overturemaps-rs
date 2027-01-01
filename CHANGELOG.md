@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/jjcfrancisco/overturemaps-rs/compare/v0.1.5...v0.1.6) - 2027-01-01
+
+### Added
+
+- add GeoArrow CRS84 metadata and DataFusion query hooks
+
+### Fixed
+
+- merge CRS84 metadata and match STAC size to selected href
+
 ## [0.1.5](https://github.com/jjcfrancisco/overturemaps-rs/compare/v0.1.4...v0.1.5) - 2026-12-31
 
 ### Added
