@@ -18,6 +18,15 @@ async fn live_catalog_query_and_gers() {
 
     // A few blocks in central London.
     let bbox = BBox::new(-0.1300, 51.5050, -0.1250, 51.5080).unwrap();
+    let files = client
+        .query(OvertureType::Place)
+        .bbox(bbox)
+        .files()
+        .await
+        .unwrap();
+    assert!(!files.is_empty());
+    assert!(files.iter().all(|f| f.size.is_some_and(|s| s > 0)));
+
     let n = client
         .query(OvertureType::Place)
         .bbox(bbox)
@@ -39,6 +48,12 @@ async fn live_catalog_query_and_gers() {
             .get("ARROW:extension:name")
             .map(String::as_str),
         Some("geoarrow.wkb")
+    );
+    assert_eq!(
+        geom.metadata()
+            .get("ARROW:extension:metadata")
+            .map(String::as_str),
+        Some(r#"{"crs":"OGC:CRS84","crs_type":"authority_code"}"#)
     );
     let batch = stream.next().await.expect("a batch").unwrap();
     let id = batch

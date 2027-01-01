@@ -9,7 +9,7 @@ It can:
 - count those features
 - look up a feature by GERS ID in the registry
 
-Output is Arrow only. Geometry stays as WKB, and the `geometry` field is tagged with the `geoarrow.wkb` extension name.
+Output is Arrow only. Geometry stays as WKB, and the `geometry` field is tagged as `geoarrow.wkb` with `OGC:CRS84` metadata.
 
 ## Install
 

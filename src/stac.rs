@@ -99,15 +99,23 @@ pub(crate) struct IndexEntry {
     pub collection: String,
     pub bbox: Option<BBox>,
     pub num_rows: Option<u64>,
+    pub size: Option<u64>,
     pub key: Path,
 }
 
 pub(crate) fn parse_index(bytes: Bytes) -> Result<Vec<IndexEntry>> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
-    let roots = ["type", "collection", "bbox", "num_rows", "assets"]
-        .iter()
-        .filter_map(|name| builder.schema().index_of(name).ok())
-        .collect::<Vec<_>>();
+    let roots = [
+        "type",
+        "collection",
+        "bbox",
+        "num_rows",
+        "file:size",
+        "assets",
+    ]
+    .iter()
+    .filter_map(|name| builder.schema().index_of(name).ok())
+    .collect::<Vec<_>>();
     let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
     let reader = builder.with_projection(mask).build()?;
 
@@ -137,17 +145,22 @@ fn parse_index_batch(batch: &RecordBatch, out: &mut Vec<IndexEntry>) -> Result<(
         .column_by_name("num_rows")
         .map(|c| cast(c, &DataType::Int64))
         .transpose()?;
-    let num_rows = num_rows.as_ref().map(|c| c.as_primitive::<Int64Type>());
+    let top_size = batch
+        .column_by_name("file:size")
+        .map(|c| cast(c, &DataType::Int64))
+        .transpose()?;
     let assets = batch
         .column_by_name("assets")
         .ok_or_else(|| Error::Stac("STAC index has no `assets` column".into()))?
-        .as_struct();
+        .as_struct_opt()
+        .ok_or_else(|| Error::Stac("STAC index `assets` column is not a struct".into()))?;
+    let aws_assets = AwsAssetColumns::new(assets)?;
 
     for row in 0..batch.num_rows() {
         if !types.is_valid(row) || types.value(row) != "Feature" || !collections.is_valid(row) {
             continue;
         }
-        let href = asset_href(assets, row)?.ok_or_else(|| {
+        let (href, asset_size) = aws_assets.get(assets, row).ok_or_else(|| {
             Error::Stac(format!(
                 "STAC index row {row} ({}) has no asset href",
                 collections.value(row)
@@ -156,43 +169,86 @@ fn parse_index_batch(batch: &RecordBatch, out: &mut Vec<IndexEntry>) -> Result<(
         out.push(IndexEntry {
             collection: collections.value(row).to_string(),
             bbox: bboxes.as_ref().and_then(|b| b.get(row)),
-            num_rows: num_rows
-                .filter(|n| n.is_valid(row))
-                .and_then(|n| u64::try_from(n.value(row)).ok()),
+            num_rows: u64_at(&num_rows, row),
+            size: asset_size.or_else(|| u64_at(&top_size, row)),
             key: href_to_key(&href)?,
         });
     }
     Ok(())
 }
 
-/// `assets.aws.alternate.s3.href`, falling back to `assets.aws.href`.
-fn asset_href(assets: &StructArray, row: usize) -> Result<Option<String>> {
-    fn child<'a>(s: &'a StructArray, name: &str, row: usize) -> Option<&'a dyn Array> {
-        let c = s.column_by_name(name)?;
-        c.is_valid(row).then_some(c.as_ref())
-    }
-    fn string(a: &dyn Array, row: usize) -> Result<Option<String>> {
-        let s = cast(a, &DataType::Utf8)?;
-        let s = s.as_string::<i32>();
-        Ok(s.is_valid(row).then(|| s.value(row).to_string()))
+fn u64_at(col: &Option<arrow::array::ArrayRef>, row: usize) -> Option<u64> {
+    col.as_ref()
+        .map(|c| c.as_primitive::<Int64Type>())
+        .filter(|n| n.is_valid(row))
+        .and_then(|n| u64::try_from(n.value(row)).ok())
+}
+
+/// Pre-cast columns under `assets.aws` (and `assets.aws.alternate.s3`).
+struct AwsAssetColumns<'a> {
+    aws: Option<&'a StructArray>,
+    aws_href: Option<arrow::array::ArrayRef>,
+    aws_size: Option<arrow::array::ArrayRef>,
+    alt: Option<&'a StructArray>,
+    s3: Option<&'a StructArray>,
+    s3_href: Option<arrow::array::ArrayRef>,
+    s3_size: Option<arrow::array::ArrayRef>,
+}
+
+impl<'a> AwsAssetColumns<'a> {
+    fn new(assets: &'a StructArray) -> Result<Self> {
+        let aws = assets.column_by_name("aws").and_then(|c| c.as_struct_opt());
+        let alt = aws
+            .and_then(|a| a.column_by_name("alternate"))
+            .and_then(|c| c.as_struct_opt());
+        let s3 = alt
+            .and_then(|a| a.column_by_name("s3"))
+            .and_then(|c| c.as_struct_opt());
+
+        let opt_cast = |s: Option<&StructArray>, name: &str, dt: &DataType| -> Result<_> {
+            s.and_then(|s| s.column_by_name(name))
+                .map(|c| cast(c, dt))
+                .transpose()
+                .map_err(Into::into)
+        };
+
+        Ok(Self {
+            aws,
+            aws_href: opt_cast(aws, "href", &DataType::Utf8)?,
+            aws_size: opt_cast(aws, "file:size", &DataType::Int64)?,
+            alt,
+            s3,
+            s3_href: opt_cast(s3, "href", &DataType::Utf8)?,
+            s3_size: opt_cast(s3, "file:size", &DataType::Int64)?,
+        })
     }
 
-    if !assets.is_valid(row) {
-        return Ok(None);
-    }
-    let Some(aws) = child(assets, "aws", row) else {
-        return Ok(None);
-    };
-    let aws = aws.as_struct();
-    let s3 = child(aws, "alternate", row).and_then(|alt| child(alt.as_struct(), "s3", row));
-    if let Some(href) = s3.and_then(|s3| child(s3.as_struct(), "href", row))
-        && let Some(h) = string(href, row)?
-    {
-        return Ok(Some(h));
-    }
-    match child(aws, "href", row) {
-        Some(href) => string(href, row),
-        None => Ok(None),
+    /// `(href, file_size)`: prefers `assets.aws.alternate.s3` over `assets.aws`.
+    fn get(&self, assets: &StructArray, row: usize) -> Option<(String, Option<u64>)> {
+        let str_at = |col: &Option<arrow::array::ArrayRef>| {
+            let s = col.as_ref()?.as_string::<i32>();
+            s.is_valid(row).then(|| s.value(row).to_string())
+        };
+
+        if !assets.is_valid(row) {
+            return None;
+        }
+        let aws = self.aws.filter(|a| a.is_valid(row))?;
+        let _ = aws;
+        let s3_valid =
+            self.alt.is_some_and(|a| a.is_valid(row)) && self.s3.is_some_and(|s| s.is_valid(row));
+
+        let href = if s3_valid {
+            str_at(&self.s3_href).or_else(|| str_at(&self.aws_href))
+        } else {
+            str_at(&self.aws_href)
+        }?;
+        let size = if s3_valid {
+            u64_at(&self.s3_size, row).or_else(|| u64_at(&self.aws_size, row))
+        } else {
+            u64_at(&self.aws_size, row)
+        };
+        Some((href, size))
     }
 }
 
@@ -289,5 +345,86 @@ mod tests {
         let r = c.registry.unwrap();
         assert_eq!(r.prefix, "registry");
         assert_eq!(r.manifest.len(), 2);
+    }
+
+    #[test]
+    fn parse_index_handles_missing_and_present_file_size() {
+        use std::sync::Arc;
+
+        use arrow::array::{ArrayRef, Int64Array, StringArray};
+        use arrow::datatypes::Field;
+        use parquet::arrow::ArrowWriter;
+
+        let to_parquet = |batch: &RecordBatch| -> Bytes {
+            let mut buf = Vec::new();
+            let mut w = ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
+            w.write(batch).unwrap();
+            w.close().unwrap();
+            buf.into()
+        };
+
+        // Minimal index without `file:size` or `num_rows`.
+        let aws_min = StructArray::from(vec![(
+            Arc::new(Field::new("href", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec!["s3://b/release/r/a.parquet"])) as ArrayRef,
+        )]);
+        let assets_min = StructArray::from(vec![(
+            Arc::new(Field::new("aws", aws_min.data_type().clone(), true)),
+            Arc::new(aws_min) as ArrayRef,
+        )]);
+        let min_batch = RecordBatch::try_from_iter([
+            (
+                "type",
+                Arc::new(StringArray::from(vec!["Feature"])) as ArrayRef,
+            ),
+            (
+                "collection",
+                Arc::new(StringArray::from(vec!["building"])) as ArrayRef,
+            ),
+            ("assets", Arc::new(assets_min) as ArrayRef),
+        ])
+        .unwrap();
+        let entries = parse_index(to_parquet(&min_batch)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key.as_ref(), "release/r/a.parquet");
+        assert_eq!(entries[0].size, None);
+        assert_eq!(entries[0].num_rows, None);
+
+        // Index with `assets.aws."file:size"` (and negative/null sizes ignored).
+        let aws_sized = StructArray::from(vec![
+            (
+                Arc::new(Field::new("href", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![
+                    "s3://b/release/r/a.parquet",
+                    "s3://b/release/r/b.parquet",
+                    "s3://b/release/r/c.parquet",
+                ])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("file:size", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![Some(1234), None, Some(-1)])) as ArrayRef,
+            ),
+        ]);
+        let assets_sized = StructArray::from(vec![(
+            Arc::new(Field::new("aws", aws_sized.data_type().clone(), true)),
+            Arc::new(aws_sized) as ArrayRef,
+        )]);
+        let sized_batch = RecordBatch::try_from_iter([
+            (
+                "type",
+                Arc::new(StringArray::from(vec!["Feature", "Feature", "Feature"])) as ArrayRef,
+            ),
+            (
+                "collection",
+                Arc::new(StringArray::from(vec!["place", "place", "place"])) as ArrayRef,
+            ),
+            ("assets", Arc::new(assets_sized) as ArrayRef),
+        ])
+        .unwrap();
+        let entries = parse_index(to_parquet(&sized_batch)).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.size).collect::<Vec<_>>(),
+            [Some(1234), None, None]
+        );
     }
 }

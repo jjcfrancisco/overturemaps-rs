@@ -20,11 +20,15 @@ use crate::stac::bbox_columns;
 use crate::{BBox, Error, OvertureType, Result};
 
 pub(crate) const GEOARROW_WKB: &str = "geoarrow.wkb";
+pub(crate) const GEOARROW_CRS84_METADATA: &str =
+    r#"{"crs":"OGC:CRS84","crs_type":"authority_code"}"#;
 const EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
+const EXTENSION_METADATA_KEY: &str = "ARROW:extension:metadata";
 
-/// Tag the `geometry` field as `geoarrow.wkb`, keeping its other field
-/// metadata. Schema-level metadata (such as GeoParquet `geo`) describes one
-/// file only, so it is dropped.
+/// Tag the `geometry` field as `geoarrow.wkb` with `OGC:CRS84` metadata,
+/// keeping its other field metadata (and any non-empty GeoArrow metadata
+/// already on a `geoarrow.wkb` field). Schema-level metadata (such as
+/// GeoParquet `geo`) describes one file only, so it is dropped.
 pub(crate) fn tag_geometry(schema: &Schema) -> SchemaRef {
     let fields = schema
         .fields()
@@ -32,9 +36,17 @@ pub(crate) fn tag_geometry(schema: &Schema) -> SchemaRef {
         .map(|f| {
             if f.name() == "geometry" {
                 let mut field = Field::clone(f);
-                field
-                    .metadata_mut()
-                    .insert(EXTENSION_NAME_KEY, GEOARROW_WKB);
+                let keep_meta = field.metadata().get(EXTENSION_NAME_KEY).map(String::as_str)
+                    == Some(GEOARROW_WKB)
+                    && field
+                        .metadata()
+                        .get(EXTENSION_METADATA_KEY)
+                        .is_some_and(|m| !m.is_empty() && m != "{}");
+                let meta = field.metadata_mut();
+                meta.insert(EXTENSION_NAME_KEY, GEOARROW_WKB);
+                if !keep_meta {
+                    meta.insert(EXTENSION_METADATA_KEY, GEOARROW_CRS84_METADATA);
+                }
                 Arc::new(field)
             } else {
                 Arc::clone(f)
@@ -318,6 +330,70 @@ mod tests {
     use super::*;
     use arrow::array::{ArrayRef, StructArray};
     use arrow::datatypes::Fields;
+    use std::collections::HashMap;
+
+    #[test]
+    fn tag_geometry_adds_crs84_and_keeps_explicit_geoarrow_metadata() {
+        let plain = Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("geometry", DataType::Binary, true).with_metadata(HashMap::from([(
+                    "PARQUET:field_id".to_string(),
+                    "2".to_string(),
+                )])),
+            ],
+            HashMap::from([("geo".to_string(), "{}".to_string())]),
+        );
+        let tagged = tag_geometry(&plain);
+        assert!(tagged.metadata().is_empty());
+        let geom = tagged.field_with_name("geometry").unwrap();
+        assert_eq!(
+            geom.metadata().get(EXTENSION_NAME_KEY).map(String::as_str),
+            Some(GEOARROW_WKB)
+        );
+        assert_eq!(
+            geom.metadata()
+                .get(EXTENSION_METADATA_KEY)
+                .map(String::as_str),
+            Some(GEOARROW_CRS84_METADATA)
+        );
+        assert_eq!(
+            geom.metadata().get("PARQUET:field_id").map(String::as_str),
+            Some("2")
+        );
+
+        let empty_meta = Schema::new(vec![
+            Field::new("geometry", DataType::Binary, true).with_metadata(HashMap::from([
+                (EXTENSION_NAME_KEY.to_string(), GEOARROW_WKB.to_string()),
+                (EXTENSION_METADATA_KEY.to_string(), "{}".to_string()),
+            ])),
+        ]);
+        assert_eq!(
+            tag_geometry(&empty_meta)
+                .field(0)
+                .metadata()
+                .get(EXTENSION_METADATA_KEY)
+                .map(String::as_str),
+            Some(GEOARROW_CRS84_METADATA)
+        );
+
+        let custom_crs =
+            r#"{"crs":{"type":"GeographicCRS","name":"WGS 84"},"crs_type":"projjson"}"#;
+        let explicit = Schema::new(vec![
+            Field::new("geometry", DataType::Binary, true).with_metadata(HashMap::from([
+                (EXTENSION_NAME_KEY.to_string(), GEOARROW_WKB.to_string()),
+                (EXTENSION_METADATA_KEY.to_string(), custom_crs.to_string()),
+            ])),
+        ]);
+        assert_eq!(
+            tag_geometry(&explicit)
+                .field(0)
+                .metadata()
+                .get(EXTENSION_METADATA_KEY)
+                .map(String::as_str),
+            Some(custom_crs)
+        );
+    }
 
     fn bbox_batch(rows: &[Option<[f64; 4]>]) -> RecordBatch {
         let col = |i: usize| -> ArrayRef {

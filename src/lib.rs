@@ -6,7 +6,7 @@
 //!
 //! Queries use the release's STAC index to read only the files that overlap
 //! the bbox, then filter rows on the `bbox` column. Geometry stays as WKB and
-//! the `geometry` field is tagged with the `geoarrow.wkb` extension name.
+//! the `geometry` field is tagged as `geoarrow.wkb` with `OGC:CRS84` metadata.
 //!
 //! ```no_run
 //! use futures::TryStreamExt;
@@ -52,7 +52,7 @@ pub use client::{
 };
 pub use error::{Error, Result};
 pub use gers::GersRecord;
-pub use query::{FeatureStream, Query};
+pub use query::{DataFile, FeatureStream, Query};
 pub use types::{BBox, OvertureType};
 
 #[cfg(all(doctest, not(target_arch = "wasm32")))]

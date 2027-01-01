@@ -43,6 +43,13 @@ fn assert_geoarrow(schema: &Schema) {
             .map(String::as_str),
         Some("geoarrow.wkb")
     );
+    assert_eq!(
+        field
+            .metadata()
+            .get("ARROW:extension:metadata")
+            .map(String::as_str),
+        Some(r#"{"crs":"OGC:CRS84","crs_type":"authority_code"}"#)
+    );
 }
 
 fn bbox(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> BBox {
@@ -494,4 +501,72 @@ async fn column_selection_rejects_empty_and_unknown_columns() {
         ),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn files_schema_and_data_store_expose_stac_metadata_without_row_reads() {
+    let (client, data, f) = recording_client().await;
+    let file_a = file_bytes(&f, BUILDING_A).await;
+    let file_b = file_bytes(&f, BUILDING_B).await;
+
+    let all = client.query(OvertureType::Building).files().await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].path.as_ref(), BUILDING_A);
+    assert_eq!(all[0].size, Some(file_a.len() as u64));
+    assert_eq!(all[0].num_rows, Some(2));
+    assert_eq!(all[0].bbox, Some(bbox(0.0, 0.0, 10.0, 10.0)));
+    assert_eq!(all[1].path.as_ref(), BUILDING_B);
+    assert_eq!(all[1].size, Some(file_b.len() as u64));
+    assert_eq!(all[1].num_rows, Some(1));
+
+    let pruned = client
+        .query(OvertureType::Building)
+        .bbox(bbox(0.0, 0.0, 5.0, 5.0))
+        .files()
+        .await
+        .unwrap();
+    assert_eq!(pruned.len(), 1);
+    assert_eq!(pruned[0].path.as_ref(), BUILDING_A);
+
+    let none = client
+        .query(OvertureType::Building)
+        .bbox(bbox(50.0, 50.0, 60.0, 60.0))
+        .files()
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+
+    // `files()` never touches the data store.
+    assert!(data.reads(BUILDING_A).is_empty());
+    assert!(data.reads(BUILDING_B).is_empty());
+
+    // `schema()` reads one footer without touching row-group column chunks,
+    // and matches `stream().schema()` for full, projected, and empty-bbox queries.
+    let full_schema = client.query(OvertureType::Building).schema().await.unwrap();
+    assert_geoarrow(&full_schema);
+    assert!(full_schema.metadata().is_empty());
+    assert!(!overlaps(
+        &data.reads(BUILDING_A),
+        &row_group_bytes(&file_a, 0)
+    ));
+    assert!(data.reads(BUILDING_B).is_empty());
+
+    let proj_q = client
+        .query(OvertureType::Building)
+        .bbox(bbox(50.0, 50.0, 60.0, 60.0))
+        .columns(["names.primary", "geometry"]);
+    let proj_schema = proj_q.clone().schema().await.unwrap();
+    assert_geoarrow(&proj_schema);
+    assert_eq!(proj_schema, proj_q.stream().await.unwrap().schema());
+
+    // `data_store()` reads the same keys returned in `DataFile::path`.
+    let fetched = client
+        .data_store()
+        .get(&pruned[0].path)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(fetched.len() as u64, pruned[0].size.unwrap());
 }
