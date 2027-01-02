@@ -1,11 +1,13 @@
 //! Async Rust client for [Overture Maps](https://overturemaps.org) data.
 //!
-//! It lists releases, streams features of one type inside a bounding box as
-//! Arrow [`RecordBatch`](arrow::array::RecordBatch)es, counts them, and looks
-//! up features by GERS ID.
+//! It lists releases, streams features of one type as Arrow
+//! [`RecordBatch`](arrow::array::RecordBatch)es (optionally narrowed by a
+//! bounding box, column [`Filter`]s, or custom [`Query::filter_fn`] closures),
+//! counts them, and looks up features by GERS ID.
 //!
 //! Queries use the release's STAC index to read only the files that overlap
-//! the bbox, then filter rows on the `bbox` column. Geometry stays as WKB and
+//! the bbox, skip non-matching row groups via Parquet statistics, and filter
+//! rows before decoding remaining output columns. Geometry stays as WKB and
 //! the `geometry` field is tagged as `geoarrow.wkb` with `OGC:CRS84` metadata.
 //!
 //! ```no_run
@@ -36,6 +38,7 @@
 
 mod client;
 mod error;
+mod expr;
 mod filter;
 mod gers;
 mod query;
@@ -51,6 +54,7 @@ pub use client::{
     DEFAULT_STAC_TIMEOUT, DEFAULT_STAC_URL,
 };
 pub use error::{Error, Result};
+pub use expr::{Column, Filter, Scalar, col};
 pub use gers::GersRecord;
 pub use query::{DataFile, FeatureStream, Query};
 pub use types::{BBox, OvertureType};

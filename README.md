@@ -5,7 +5,7 @@ Async Rust client for [Overture Maps](https://overturemaps.org) data.
 It can:
 
 - list releases and get the latest one
-- stream the features of one type inside a bounding box as Arrow `RecordBatch`es
+- stream the features of one type inside a bounding box or matching column filters as Arrow `RecordBatch`es
 - count those features
 - inspect matching Parquet files and Arrow schemas without reading data
 - look up a feature by GERS ID in the registry
@@ -87,6 +87,66 @@ async fn main() -> overturemaps::Result<()> {
 ```
 
 Use `.columns(["id", "names.primary"])` to fetch only the columns or struct fields you need, skipping `geometry` and other unused columns. Use `.release("2026-12-16.0")` to query an older release. Leave out `.bbox(...)` to read every feature of the type, which is a lot of data for most types.
+
+### Filter by column
+
+Use `col(...)` with `.filter(...)` to prune row groups via Parquet statistics and filter rows before decoding remaining columns:
+
+```rust,no_run
+use futures::TryStreamExt;
+use overturemaps::{BBox, Client, OvertureType, col};
+
+#[tokio::main]
+async fn main() -> overturemaps::Result<()> {
+    let client = Client::new()?;
+    let bbox = BBox::new(-0.13, 51.50, -0.12, 51.51)?;
+
+    let batches: Vec<_> = client
+        .query(OvertureType::Place)
+        .bbox(bbox)
+        .filter(col("basic_category").eq("coffee_shop"))
+        .filter(col("confidence").gte(0.8))
+        .columns(["id", "names.primary", "geometry"])
+        .stream()
+        .await?
+        .try_collect()
+        .await?;
+    println!("{} batches", batches.len());
+    Ok(())
+}
+```
+
+Combine conditions with `.and(...)`, `.or(...)`, `!filter`, `.in_list(...)`, `.is_null()`, and `.is_not_null()`. For custom Arrow logic (such as inspecting list/map columns or custom string matching), pass the columns your closure needs to `.filter_fn(...)`:
+
+```rust,no_run
+use futures::TryStreamExt;
+use overturemaps::arrow::array::{Array, AsArray, BooleanArray};
+use overturemaps::{BBox, Client, OvertureType};
+
+#[tokio::main]
+async fn main() -> overturemaps::Result<()> {
+    let client = Client::new()?;
+    let bbox = BBox::new(-0.13, 51.50, -0.12, 51.51)?;
+
+    let batches: Vec<_> = client
+        .query(OvertureType::Place)
+        .bbox(bbox)
+        .filter_fn(["names.primary"], |batch| {
+            let names = batch.column_by_name("names").unwrap().as_struct();
+            let primary = names.column_by_name("primary").unwrap().as_string::<i32>();
+            Ok(BooleanArray::from_iter((0..primary.len()).map(|i| {
+                primary.is_valid(i).then(|| primary.value(i).contains("Coffee"))
+            })))
+        })
+        .columns(["id", "names.primary"])
+        .stream()
+        .await?
+        .try_collect()
+        .await?;
+    println!("{} batches", batches.len());
+    Ok(())
+}
+```
 
 ### Count
 
@@ -170,7 +230,7 @@ The data store root must match the bucket root, so keys look like `release/<rele
 
 ## How queries work
 
-A query reads the release's STAC index (`collections.parquet`), keeps the files of the requested type whose bbox overlaps the query, and reads only those. Inside each file it skips row groups using the `bbox` column statistics, then keeps rows whose `bbox` overlaps the query. Boxes that only touch at an edge don't count as overlapping.
+A query reads the release's STAC index (`collections.parquet`), keeps the files of the requested type whose bbox overlaps the query, and reads only those. Inside each file it skips row groups using the `bbox` and filter column statistics, then evaluates `bbox`, `.filter(...)`, and `.filter_fn(...)` stages before decoding any remaining output columns. Boxes that only touch at an edge don't count as overlapping.
 
 Files are read in parallel (4 at a time by default), so batches come back in no fixed order.
 

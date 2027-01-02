@@ -14,9 +14,9 @@ use common::{
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use overturemaps::arrow::array::{AsArray, RecordBatch};
+use overturemaps::arrow::array::{Array, AsArray, BooleanArray, RecordBatch};
 use overturemaps::arrow::datatypes::Schema;
-use overturemaps::{BBox, Error, OvertureType};
+use overturemaps::{BBox, Error, Filter, OvertureType, col};
 
 fn ids(batches: &[RecordBatch]) -> Vec<String> {
     let mut ids: Vec<String> = batches
@@ -678,4 +678,186 @@ async fn features_from_records_skips_removed_and_rejects_bad_path() {
     bad.path = Some("release/2026-02-01.0/bad/a.parquet".into());
     let err = f.client.features_from_records([&bad]).await.unwrap_err();
     assert!(matches!(err, Error::Stac(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn stream_prefetches_footer_in_one_request_and_reuses_first_file_metadata() {
+    let (client, data, f) = recording_client().await;
+    let file_a = file_bytes(&f, BUILDING_A).await;
+    let file_b = file_bytes(&f, BUILDING_B).await;
+
+    let batches: Vec<RecordBatch> = client
+        .query(OvertureType::Building)
+        .columns(["id"])
+        .stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(ids(&batches), ["a1", "a2", "b1"]);
+
+    // Footer prefetch clamps to known file size -> 1 suffix read per file, and
+    // `BUILDING_A`'s footer is reused between schema discovery and `open_file`.
+    assert_eq!(data.suffix_reads(BUILDING_A), vec![file_a.len() as u64]);
+    assert_eq!(data.suffix_reads(BUILDING_B), vec![file_b.len() as u64]);
+}
+
+#[tokio::test]
+async fn declarative_filter_skips_non_matching_row_groups_and_unselected_columns() {
+    let (client, data, f) = recording_client().await;
+    let file_a = file_bytes(&f, BUILDING_A).await;
+
+    let batches: Vec<RecordBatch> = client
+        .query(OvertureType::Building)
+        .filter(Filter::column("names.primary").eq("Name a1"))
+        .filter(col("names.common").is_not_null())
+        .columns(["id"])
+        .stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(ids(&batches), ["a1"]);
+
+    // Row group 1 of BUILDING_A ("Name a2") and all of BUILDING_B ("Name b1")
+    // are pruned from footer statistics; geometry in row group 0 is untouched.
+    let reads_a = data.reads(BUILDING_A);
+    assert!(overlaps(&reads_a, &row_group_bytes(&file_a, 0)));
+    assert!(
+        !overlaps(&reads_a, &row_group_bytes(&file_a, 1)),
+        "{reads_a:?}"
+    );
+    assert!(
+        !overlaps(&reads_a, &column_bytes(&file_a, 0, "geometry")),
+        "{reads_a:?}"
+    );
+    assert!(
+        data.reads(BUILDING_B).is_empty(),
+        "expected BUILDING_B row groups to be pruned, got {:?}",
+        data.reads(BUILDING_B)
+    );
+}
+
+#[tokio::test]
+async fn filtered_count_prunes_row_groups_and_skips_geometry() {
+    let (client, data, f) = recording_client().await;
+    let file_a = file_bytes(&f, BUILDING_A).await;
+
+    let n = client
+        .query(OvertureType::Building)
+        .filter(col("id").in_list(["a2", "b1"]))
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+
+    let reads_a = data.reads(BUILDING_A);
+    assert!(
+        !overlaps(&reads_a, &row_group_bytes(&file_a, 0)),
+        "{reads_a:?}"
+    );
+    assert!(overlaps(&reads_a, &row_group_bytes(&file_a, 1)));
+    assert!(
+        !overlaps(&reads_a, &column_bytes(&file_a, 1, "geometry")),
+        "{reads_a:?}"
+    );
+}
+
+#[tokio::test]
+async fn filter_fn_composes_with_bbox_and_filter_and_validates_errors() {
+    let f = fixture().await;
+
+    let batches: Vec<RecordBatch> = f
+        .client
+        .query(OvertureType::Building)
+        .bbox(bbox(0.0, 0.0, 15.0, 15.0))
+        .filter(col("id").ne("a1"))
+        .filter_fn(["names.primary"], |batch| {
+            let names = batch.column_by_name("names").unwrap().as_struct();
+            let primary = names.column_by_name("primary").unwrap().as_string::<i32>();
+            Ok(BooleanArray::from_iter((0..primary.len()).map(|i| {
+                primary
+                    .is_valid(i)
+                    .then(|| primary.value(i).ends_with("a2"))
+            })))
+        })
+        .columns(["id"])
+        .stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(ids(&batches), ["a2"]);
+
+    let counted = f
+        .client
+        .query(OvertureType::Building)
+        .filter_fn(["id"], |batch| {
+            let id_col = batch.column_by_name("id").unwrap().as_string::<i32>();
+            Ok(BooleanArray::from_iter(
+                id_col.iter().map(|v| v.map(|s| s.starts_with('a'))),
+            ))
+        })
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(counted, 2);
+
+    // Empty column list in filter_fn fails immediately.
+    let err = f
+        .client
+        .query(OvertureType::Building)
+        .filter_fn(Vec::<&str>::new(), |_| {
+            Ok(BooleanArray::from(Vec::<bool>::new()))
+        })
+        .files()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::EmptyColumns), "{err:?}");
+
+    // Unknown column in filter fails even when bbox matches zero files.
+    let empty_bbox = bbox(50.0, 50.0, 60.0, 60.0);
+    for res in [
+        f.client
+            .query(OvertureType::Building)
+            .bbox(empty_bbox)
+            .filter(col("nope").eq(1))
+            .schema()
+            .await
+            .map(|_| ()),
+        f.client
+            .query(OvertureType::Building)
+            .bbox(empty_bbox)
+            .filter(col("nope").eq(1))
+            .stream()
+            .await
+            .map(|_| ()),
+        f.client
+            .query(OvertureType::Building)
+            .bbox(empty_bbox)
+            .filter(col("nope").eq(1))
+            .count()
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(res, Err(Error::UnknownColumn { ref column, .. }) if column == "nope"),
+            "{res:?}"
+        );
+    }
+
+    // Wrong-length BooleanArray returned by filter_fn surfaces an error.
+    let bad_len: Result<Vec<RecordBatch>, Error> = f
+        .client
+        .query(OvertureType::Building)
+        .filter_fn(["id"], |_| Ok(BooleanArray::from(vec![true, false, true])))
+        .stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await;
+    assert!(bad_len.is_err());
 }

@@ -396,6 +396,7 @@ fn index_parquet(sizes: [i64; 3]) -> Bytes {
 pub struct Recording {
     inner: Arc<InMemory>,
     reads: Mutex<Vec<(Path, Range<u64>)>>,
+    suffix_reads: Mutex<Vec<(Path, u64)>>,
 }
 
 impl Recording {
@@ -403,6 +404,7 @@ impl Recording {
         Self {
             inner,
             reads: Mutex::default(),
+            suffix_reads: Mutex::default(),
         }
     }
 
@@ -417,8 +419,26 @@ impl Recording {
             .collect()
     }
 
+    /// Suffix byte lengths requested from `key` so far.
+    pub fn suffix_reads(&self, key: &str) -> Vec<u64> {
+        self.suffix_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.as_ref() == key)
+            .map(|(_, n)| *n)
+            .collect()
+    }
+
     fn record(&self, location: &Path, range: Range<u64>) {
         self.reads.lock().unwrap().push((location.clone(), range));
+    }
+
+    fn record_suffix(&self, location: &Path, len: u64) {
+        self.suffix_reads
+            .lock()
+            .unwrap()
+            .push((location.clone(), len));
     }
 }
 
@@ -452,8 +472,10 @@ impl ObjectStore for Recording {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if let Some(GetRange::Bounded(r)) = &options.range {
-            self.record(location, r.clone());
+        match &options.range {
+            Some(GetRange::Bounded(r)) => self.record(location, r.clone()),
+            Some(GetRange::Suffix(n)) => self.record_suffix(location, *n),
+            _ => {}
         }
         self.inner.get_opts(location, options).await
     }

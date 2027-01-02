@@ -11,7 +11,9 @@ use arrow::compute::{and, cast, prep_null_mask_filter};
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter, RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{
+    ArrowPredicate, ArrowPredicateFn, RowFilter, RowSelection, RowSelector,
+};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::statistics::Statistics;
@@ -116,7 +118,7 @@ pub(crate) fn projected_schema(schema: &Schema, mask: &ProjectionMask) -> Schema
     tag_geometry(&Schema::new(fields))
 }
 
-fn leaf_range(schema: &Schema, col: &str) -> Option<Range<usize>> {
+pub(crate) fn leaf_range(schema: &Schema, col: &str) -> Option<Range<usize>> {
     let mut parts = col.split('.');
     let first = parts.next().filter(|p| !p.is_empty())?;
     let (mut field, mut start) = find_in_fields(schema.fields(), first, 0)?;
@@ -213,7 +215,7 @@ pub(crate) fn bbox_mask(batch: &RecordBatch, query: &BBox) -> Result<BooleanArra
     Ok(drop_nulls(mask))
 }
 
-fn drop_nulls(mask: BooleanArray) -> BooleanArray {
+pub(crate) fn drop_nulls(mask: BooleanArray) -> BooleanArray {
     if mask.null_count() == 0 {
         mask
     } else {
@@ -248,10 +250,14 @@ pub(crate) fn ids_mask(
     Ok(BooleanArray::from(values))
 }
 
-pub(crate) fn bbox_row_filter(schema: &SchemaDescriptor, query: BBox) -> Result<RowFilter> {
+pub(crate) fn bbox_predicate(
+    schema: &SchemaDescriptor,
+    query: BBox,
+) -> Result<Box<dyn ArrowPredicate>> {
     let mask = ProjectionMask::leaves(schema, bbox_leaves(schema)?);
-    let pred = ArrowPredicateFn::new(mask, move |batch| bbox_mask(&batch, &query));
-    Ok(RowFilter::new(vec![Box::new(pred)]))
+    Ok(Box::new(ArrowPredicateFn::new(mask, move |batch| {
+        bbox_mask(&batch, &query)
+    })))
 }
 
 pub(crate) fn id_row_filter(schema: &SchemaDescriptor, id: String) -> Result<RowFilter> {
@@ -285,7 +291,12 @@ fn f64_min_max(stats: Option<&Statistics>) -> (Option<f64>, Option<f64>) {
     }
 }
 
-fn rg_matches_bbox(rg: &RowGroupMetaData, leaves: [usize; 4], query: &BBox, strict: bool) -> bool {
+pub(crate) fn rg_matches_bbox(
+    rg: &RowGroupMetaData,
+    leaves: [usize; 4],
+    query: &BBox,
+    strict: bool,
+) -> bool {
     let [xmin, ymin, xmax, ymax] = leaves;
     let before = |a: f64, b: f64| if strict { a >= b } else { a > b };
     let stat = |leaf: usize| f64_min_max(rg.column(leaf).statistics());
@@ -315,6 +326,7 @@ fn any_sorted_id_in_range(sorted_ids: &[String], min: Option<&[u8]>, max: Option
 /// Row groups that may hold rows whose bbox overlaps `query`, judged from
 /// column statistics. With `strict`, edge-touching boxes are excluded like
 /// [`BBox::intersects`]; otherwise they're kept.
+#[cfg(test)]
 pub(crate) fn prune_by_bbox(
     metadata: &ParquetMetaData,
     leaves: [usize; 4],

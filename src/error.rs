@@ -46,16 +46,23 @@ pub enum Error {
         release: String,
     },
 
-    /// [`Query::columns`](crate::Query::columns) was called with an empty list.
+    /// [`Query::columns`](crate::Query::columns) or [`Query::filter_fn`](crate::Query::filter_fn)
+    /// was called with an empty column list.
     #[error("column selection must not be empty")]
     EmptyColumns,
 
-    /// A column passed to [`Query::columns`](crate::Query::columns) does not exist in the schema.
+    /// A column passed to [`Query::columns`](crate::Query::columns),
+    /// [`Query::filter`](crate::Query::filter), or
+    /// [`Query::filter_fn`](crate::Query::filter_fn) does not exist in the schema.
     #[error("{overture_type} schema has no column {column:?}")]
     UnknownColumn {
         overture_type: OvertureType,
         column: String,
     },
+
+    /// A filter passed to [`Query::filter`](crate::Query::filter) is not valid for the schema.
+    #[error("invalid filter: {0}")]
+    InvalidFilter(String),
 }
 
 /// Result type used throughout this crate.

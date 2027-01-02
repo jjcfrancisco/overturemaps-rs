@@ -6,14 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, Float64Array, RecordBatch, StringArray, StructArray,
+    Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Float64Array, RecordBatch, StringArray,
+    StructArray,
 };
 use arrow::datatypes::{DataType, Field, Fields};
 use common::{OLD_RELEASE, RELEASE, catalog_json, fixture, put};
 use futures::TryStreamExt;
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
-use overturemaps::{BBox, Client, Error, OvertureType};
+use overturemaps::{BBox, Client, Error, OvertureType, col};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
@@ -113,6 +114,25 @@ async fn catalog_ttl_query_zstd_and_gers_work_on_wasm() {
         .await
         .unwrap();
     assert_eq!(batch_ids(&batches), vec!["a1"]);
+
+    let filtered: Vec<RecordBatch> = fx
+        .client
+        .query(OvertureType::Building)
+        .filter(col("names.primary").eq("Name a2"))
+        .filter_fn(["id"], |batch| {
+            let id_col = batch.column_by_name("id").unwrap().as_string::<i32>();
+            Ok(BooleanArray::from_iter(
+                id_col.iter().map(|v| v.map(|s| s == "a2")),
+            ))
+        })
+        .columns(["id"])
+        .stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(batch_ids(&filtered), vec!["a2"]);
 
     let rec = fx
         .client
