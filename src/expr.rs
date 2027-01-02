@@ -8,8 +8,8 @@ use std::ops::Not;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Float64Array, LargeStringArray, PrimitiveArray,
-    RecordBatch, StringArray, StringViewArray,
+    Array, ArrayRef, AsArray, BooleanArray, LargeStringArray, PrimitiveArray, RecordBatch,
+    StringArray, StringViewArray,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::cast;
@@ -910,31 +910,39 @@ fn eval_ord_stats<T: Ord + ?Sized>(
     }
 }
 
-fn eval_f64_stats(op: CmpOp, val: f64, min: Option<f64>, max: Option<f64>, exact: bool) -> RgEval {
+fn eval_f64_stats(op: CmpOp, val: f64, min: Option<f64>, max: Option<f64>) -> RgEval {
     if min.is_some_and(f64::is_nan) || max.is_some_and(f64::is_nan) {
         return RgEval::BOTH;
     }
-    let eq_eval = RgEval {
-        can_be_true: !min.is_some_and(|lo| lo > val) && !max.is_some_and(|hi| hi < val),
-        can_be_false: !(exact
-            && min.is_some_and(|lo| lo == val)
-            && max.is_some_and(|hi| hi == val)),
-    };
-    let lt_eval = RgEval {
-        can_be_true: !min.is_some_and(|lo| lo >= val),
-        can_be_false: !max.is_some_and(|hi| hi < val),
-    };
-    let lte_eval = RgEval {
-        can_be_true: !min.is_some_and(|lo| lo > val),
-        can_be_false: !max.is_some_and(|hi| hi <= val),
-    };
+    // Parquet omits NaNs from finite min/max bounds when finite values are
+    // present, so a hidden NaN can always make IEEE 754 `==`, `<`, `<=`, `>`,
+    // and `>=` evaluate to false (and `!=` evaluate to true).
+    let in_range = !min.is_some_and(|lo| lo > val) && !max.is_some_and(|hi| hi < val);
     match op {
-        CmpOp::Eq => eq_eval,
-        CmpOp::Ne => eq_eval.invert(),
-        CmpOp::Lt => lt_eval,
-        CmpOp::Gte => lt_eval.invert(),
-        CmpOp::Lte => lte_eval,
-        CmpOp::Gt => lte_eval.invert(),
+        CmpOp::Eq => RgEval {
+            can_be_true: in_range,
+            can_be_false: true,
+        },
+        CmpOp::Ne => RgEval {
+            can_be_true: true,
+            can_be_false: in_range,
+        },
+        CmpOp::Lt => RgEval {
+            can_be_true: !min.is_some_and(|lo| lo >= val),
+            can_be_false: true,
+        },
+        CmpOp::Lte => RgEval {
+            can_be_true: !min.is_some_and(|lo| lo > val),
+            can_be_false: true,
+        },
+        CmpOp::Gt => RgEval {
+            can_be_true: !max.is_some_and(|hi| hi <= val),
+            can_be_false: true,
+        },
+        CmpOp::Gte => RgEval {
+            can_be_true: !max.is_some_and(|hi| hi < val),
+            can_be_false: true,
+        },
     }
 }
 
@@ -976,19 +984,14 @@ fn int_stats(stats: Option<&Statistics>, kind: IntKind) -> (Option<i128>, Option
     }
 }
 
-fn float_stats(stats: Option<&Statistics>) -> (Option<f64>, Option<f64>, bool) {
+fn float_stats(stats: Option<&Statistics>) -> (Option<f64>, Option<f64>) {
     match stats {
-        Some(Statistics::Double(s)) => (
-            s.min_opt().copied(),
-            s.max_opt().copied(),
-            s.min_is_exact() && s.max_is_exact(),
-        ),
+        Some(Statistics::Double(s)) => (s.min_opt().copied(), s.max_opt().copied()),
         Some(Statistics::Float(s)) => (
             s.min_opt().map(|v| f64::from(*v)),
             s.max_opt().map(|v| f64::from(*v)),
-            s.min_is_exact() && s.max_is_exact(),
         ),
-        _ => (None, None, false),
+        _ => (None, None),
     }
 }
 
@@ -1073,8 +1076,8 @@ impl CompiledNode {
                         eval_ord_stats(*op, value, min.as_ref(), max.as_ref(), exact)
                     }
                     TypedScalar::Float(v) => {
-                        let (min, max, exact) = float_stats(stats);
-                        eval_f64_stats(*op, *v, min, max, exact)
+                        let (min, max) = float_stats(stats);
+                        eval_f64_stats(*op, *v, min, max)
                     }
                     TypedScalar::Utf8(s) => {
                         let (min, max, exact) = bytes_stats(stats);
@@ -1124,14 +1127,12 @@ impl CompiledNode {
                         }
                     }
                     TypedList::Float { values } => {
-                        let (min, max, exact) = float_stats(stats);
-                        let only_one_in_set = exact
-                            && min.is_some_and(|lo| !lo.is_nan())
-                            && min == max
-                            && values.contains(&min.unwrap());
+                        let (min, max) = float_stats(stats);
                         RgEval {
                             can_be_true: any_f64_in_range(values, min, max),
-                            can_be_false: !only_one_in_set,
+                            // Parquet omits NaNs from finite min/max, so a hidden NaN
+                            // could still fail membership under `!in_list(...)`.
+                            can_be_false: true,
                         }
                     }
                     TypedList::Utf8 { sorted, set } => {
@@ -1349,7 +1350,7 @@ fn eval_cmp(col: &ArrayRef, op: CmpOp, value: &TypedScalar) -> Result<BooleanArr
             IntKind::U32 => cmp_int_array::<UInt32Type>(col, op, *value),
             IntKind::U64 => cmp_int_array::<UInt64Type>(col, op, *value),
         },
-        TypedScalar::Float(v) => {
+        TypedScalar::Float(target) => {
             let casted = if *col.data_type() == DataType::Float64 {
                 Cow::Borrowed(col)
             } else {
@@ -1360,7 +1361,25 @@ fn eval_cmp(col: &ArrayRef, op: CmpOp, value: &TypedScalar) -> Result<BooleanArr
                 .ok_or_else(|| {
                     ArrowError::SchemaError(format!("expected Float64, got {}", casted.data_type()))
                 })?;
-            apply_cmp_datum(arr, &Float64Array::new_scalar(*v), op)
+            let nulls = arr.logical_nulls();
+            let target = *target;
+            // Use IEEE 754 comparisons rather than Arrow's `totalOrder` kernel so
+            // `-0.0 == +0.0` matches `in_list` and NaN never satisfies `<`/`>`/`<=`/`>=`.
+            let values = BooleanBuffer::collect_bool(arr.len(), |i| {
+                if !arr.is_valid(i) {
+                    return false;
+                }
+                let v = arr.value(i);
+                match op {
+                    CmpOp::Eq => v == target,
+                    CmpOp::Ne => v != target,
+                    CmpOp::Lt => v < target,
+                    CmpOp::Lte => v <= target,
+                    CmpOp::Gt => v > target,
+                    CmpOp::Gte => v >= target,
+                }
+            });
+            Ok(BooleanArray::new(values, nulls))
         }
         TypedScalar::Utf8(s) => match col.data_type() {
             DataType::Utf8 => {
@@ -1768,5 +1787,56 @@ mod tests {
             check(col("score").gt(f64::NAN)),
             Err(Error::InvalidFilter(_))
         ));
+    }
+
+    #[test]
+    fn float_signed_zeros_and_nans_agree_between_pruning_and_evaluation() {
+        use arrow::array::Float64Array;
+
+        // RG 0: [-0.0, +0.0]
+        // RG 1: [1.0, NaN]
+        let vals = Float64Array::from(vec![Some(-0.0), Some(0.0), Some(1.0), Some(f64::NAN)]);
+        let batch = RecordBatch::try_from_iter([("x", Arc::new(vals) as ArrayRef)]).unwrap();
+        let meta = metadata_for(std::slice::from_ref(&batch));
+        let rgs = meta.metadata().row_groups();
+        assert_eq!(rgs.len(), 2);
+
+        let check = |f: Filter, expected_rows: [bool; 4], expected_rgs: &[usize]| {
+            let compiled = f
+                .clone()
+                .compile(meta.schema(), meta.parquet_schema(), OvertureType::Building)
+                .unwrap();
+            let kept_rgs: Vec<usize> = rgs
+                .iter()
+                .enumerate()
+                .filter(|(_, rg)| compiled.matches_row_group(rg))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(kept_rgs, expected_rgs, "row groups for {f:?}");
+            assert_eq!(
+                eval_rows(&meta, &batch, f),
+                expected_rows.to_vec(),
+                "rows mismatch"
+            );
+        };
+
+        // Signed zeros match under both `eq` and `in_list` and never satisfy `lt(0.0)`/`ne(0.0)`.
+        check(col("x").eq(-0.0), [true, true, false, false], &[0]);
+        check(col("x").eq(0.0), [true, true, false, false], &[0]);
+        check(col("x").in_list([-0.0]), [true, true, false, false], &[0]);
+        check(col("x").lt(0.0), [false, false, false, false], &[]);
+
+        // Hidden NaN in RG 1 (`[1.0, NaN]` has min=max=1.0) must not be pruned under `ne`,
+        // `!eq`, `!in_list`, or `!lt`.
+        check(col("x").ne(1.0), [true, true, false, true], &[0, 1]);
+        check(!col("x").eq(1.0), [true, true, false, true], &[0, 1]);
+        check(!col("x").in_list([1.0]), [true, true, false, true], &[0, 1]);
+        check(!col("x").lt(2.0), [false, false, false, true], &[0, 1]);
+
+        // Positive comparisons never match NaN, so RG 1 (`min=max=1.0`) still prunes `gt(1.0)`.
+        check(col("x").gt(1.0), [false, false, false, false], &[]);
+        check(col("x").gte(1.0), [false, false, true, false], &[1]);
+        // `!ne(0.0)` on RG 1 (`min=max=1.0`) is false for both `1.0` and `NaN`.
+        check(!col("x").ne(0.0), [true, true, false, false], &[0]);
     }
 }
